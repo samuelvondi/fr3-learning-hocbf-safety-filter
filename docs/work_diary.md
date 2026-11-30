@@ -14,6 +14,7 @@ High-level log of what was done. Results and findings are in the topic documents
 - Spawn placement changed to the static-obstacle rules, with 20 candidates per scenario tried in order at spawn time (the first version on the EE path was almost always skipped by the spawn guard). Spawn statistics count only runs where the obstacle spawned.
 - Findings in `env_modes_findings.md`.
 - Fixed the generator distance bug in default mode too (exact sim distance). Default generation changes; the verify generation baseline was re-recorded, the old one kept. The unfixed generator is kept as `generate_candidate_scenarios_legacy.py` (reproduces the fullpool candidates exactly; checked by `verify.sh quick`). Reran the default smoke preset. `config/env_smoke/` added to `.gitignore`.
+- Evaluated the best controller (published NN, recover B = 200, brake 0.05, K_d = 20) on 100 PD-failed scenarios per environment mode (`data/env_eval/`); results in `env_modes_findings.md`.
 
 ## 2026-11-30 — Physical feasibility of the remaining QP fails
 
