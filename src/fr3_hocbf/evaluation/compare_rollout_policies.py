@@ -64,6 +64,7 @@ from fr3_hocbf.sim.rollout import (
     compute_barrier_metrics,
     has_spawn,
     spawn_update,
+    compute_pair_extras,
     MAX_OBSTACLES,
 )
 from fr3_hocbf.sim.nominal_controller import nominal_controller_js_standalone
@@ -419,6 +420,7 @@ def rollout_one_policy(
     od_log: list[dict] | None = None,
     jl_log: list[dict] | None = None,
     obs_log: list[dict] | None = None,
+    pair_log: list[dict] | None = None,
 ) -> tuple[dict, list[dict]]:
     model = context["model"]
     data = model.createData()
@@ -850,6 +852,25 @@ def rollout_one_policy(
                    for key in ("h_all", "Lf_h_all", "vrel_sq2_all", "Lg_psi_all", "pair_mask")},
             )
 
+        if args.log_pair_rows and pair_log is not None:
+            # Logging only: active pair rows (and the argmin-h pair) of this step's QP.
+            ex = compute_pair_extras(model, data, q_full, dq_full, next_obstacles, active_links, self_collision_link_pair)
+            h_r = np.asarray(all_pair_terms["h_all"], dtype=float)
+            lf_r = np.asarray(all_pair_terms["Lf_h_all"], dtype=float)
+            beta_r = np.broadcast_to(np.asarray(p2_qp, dtype=float), (NUM_PAIR_ROWS,))
+            slack = (A_full[:NUM_PAIR_ROWS] @ ddq_safe - b_full[:NUM_PAIR_ROWS]) if qp_solved else np.full(NUM_PAIR_ROWS, np.nan)
+            real = np.isfinite(ex["dist_all"])
+            j_min = int(np.flatnonzero(real)[np.argmin(h_r[real])]) if np.any(real) else -1
+            for j in np.flatnonzero(real & ((mask_full[:NUM_PAIR_ROWS] > 0.5) | (np.arange(NUM_PAIR_ROWS) == j_min))):
+                pair_log.append({
+                    "scenario": Path(scenario_path).stem, "mode": mode, "step": k, "row": int(j),
+                    "obs": int(j % MAX_OBSTACLES) if j < NUM_PAIR_ROWS - len(self_collision_link_pair) else -1,
+                    "active": bool(mask_full[j] > 0.5), "argmin": bool(j == j_min), "qp_solved": bool(qp_solved),
+                    "h": float(h_r[j]), "Lf_h": float(lf_r[j]), "psi": float(lf_r[j] + float(p1) * h_r[j]),
+                    "gamma": float(p1), "beta": float(beta_r[j]), "slack": float(slack[j]),
+                    "dist": float(ex["dist_all"][j]), "closing_speed": float(ex["closing_all"][j]),
+                    "obs_vn": float(ex["obs_vn_all"][j]),
+                })
         if od_step is not None and od_log is not None:
             od_log.append(_od_log_row(scenario_path, k, od_step, args))
 
@@ -1300,6 +1321,9 @@ def main():
     parser.add_argument("--log-obstacles", action="store_true",
                         help="Logging only: env/argmin/spawn summary columns and a per-step obstacle CSV "
                              "(<out-prefix>_obstacles.csv).")
+    parser.add_argument("--log-pair-rows", action="store_true",
+                        help="Logging only: per step, the active HOCBF pair rows and the argmin-h pair (h, Lf_h, psi, "
+                             "beta, row slack, surface distance, closing speed, obstacle normal speed) to <out-prefix>_pairs.csv.")
     parser.add_argument("--spawn-min-dist", type=float, default=0.10,
                         help="Spawned obstacles (env mode spawn): defer the spawn while the surface distance to a "
                              "link is below this (m).")
@@ -1376,6 +1400,7 @@ def main():
     all_od_rows: list[dict] = []
     all_jl_rows: list[dict] = []
     all_obs_rows: list[dict] = []
+    all_pair_rows: list[dict] = []
 
     total_t0 = time.time()
     for scen_i, scenario_path in enumerate(scenario_paths):
@@ -1392,6 +1417,7 @@ def main():
                 od_log=all_od_rows,
                 jl_log=all_jl_rows,
                 obs_log=all_obs_rows,
+                pair_log=all_pair_rows,
             )
             all_summaries.append(summary)
             all_rows.extend(rows)
@@ -1420,6 +1446,10 @@ def main():
         od_rows_csv = f"{args.out_prefix}_od_steps.csv"
         write_csv(od_rows_csv, all_od_rows)
         print(f"wrote od step CSV:  {od_rows_csv}")
+    if all_pair_rows:
+        pair_rows_csv = f"{args.out_prefix}_pairs.csv"
+        write_csv(pair_rows_csv, all_pair_rows)
+        print(f"wrote pair-row CSV: {pair_rows_csv}")
     if all_obs_rows:
         obs_rows_csv = f"{args.out_prefix}_obstacles.csv"
         write_csv(obs_rows_csv, all_obs_rows)

@@ -428,6 +428,43 @@ def compute_barrier_metrics(
     }
 
 
+def compute_pair_extras(model, data, q_full, dq_full, obstacles, active_links, self_collision_link_pair):
+    """Logging only (--log-pair-rows): per pair row, in the order of compute_all_pair_terms, the surface distance,
+    the closing speed -n.v_rel (> 0: approaching) and the obstacle speed along n (> 0: moving towards the link),
+    with n the unit vector from the obstacle (b) to the link (a). NaN for padded / hidden slots."""
+    pin.forwardKinematics(model, data, q_full, dq_full, np.zeros(model.nv))
+    pin.computeJointJacobians(model, data, q_full)
+    pin.updateFramePlacements(model, data)
+    n_rows = len(active_links) * MAX_OBSTACLES + len(self_collision_link_pair)
+    dist, closing, obs_vn = (np.full(n_rows, np.nan) for _ in range(3))
+
+    def capsule(link):
+        J0 = pin.getFrameJacobian(model, data, link["start_frame_id"], pin.ReferenceFrame.LOCAL_WORLD_ALIGNED)[:3, :]
+        J1 = pin.getFrameJacobian(model, data, link["end_frame_id"], pin.ReferenceFrame.LOCAL_WORLD_ALIGNED)[:3, :]
+        return CapsuleKinematics(p0=data.oMf[link["start_frame_id"]].translation, p1=data.oMf[link["end_frame_id"]].translation,
+                                 radius=link["radius"], J0=J0, J1=J1, name=link["name"])
+
+    def fill(r, pair):
+        n = pair.p_rel / max(float(np.linalg.norm(pair.p_rel)), 1e-12)
+        dist[r] = pair.dist_surfaces
+        closing[r] = -float(np.dot(n, pair.v_rel))
+        obs_vn[r] = float(np.dot(n, pair.v_b))
+
+    for li, link in enumerate(active_links):
+        cap = capsule(link)
+        for oi in range(MAX_OBSTACLES):
+            if oi < len(obstacles) and obstacle_visible(obstacles[oi]):
+                ob = obstacles[oi]
+                fill(li * MAX_OBSTACLES + oi, compute_pair_geometry(
+                    cap, CapsuleKinematics(p0=ob["pose_start"], p1=ob["pose_end"], radius=ob["radius"],
+                                           linear_velocity=ob["velocity"]), dq=dq_full))
+    by_name = {l["name"]: l for l in active_links}
+    for si, (a, b) in enumerate(self_collision_link_pair):
+        if a in by_name and b in by_name:
+            fill(len(active_links) * MAX_OBSTACLES + si, compute_pair_geometry(capsule(by_name[a]), capsule(by_name[b]), dq=dq_full))
+    return {"dist_all": dist, "closing_all": closing, "obs_vn_all": obs_vn}
+
+
 def _argmin_info(pair, link_name, obs, obs_velocity):
     """Normal velocities of the closest points, n from the obstacle (b) to the link (a):
     link_vn > 0: link moves away; obs_vn > 0: obstacle moves towards the link."""

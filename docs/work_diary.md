@@ -2,7 +2,13 @@
 
 High-level log of what was done. Results and findings are in the topic documents:
 `per_pair_beta_findings.md` (experiments and analyses), `fallback_findings.md` (runtime fallback), `od_hocbf_findings.md` (optimal-decay controller), `dev_notes.md` (environment, tooling, verification),
-`paper_alignment.md` (the 2026-10 alignment of the code with the paper), `joint_limit_findings.md` (joint-box infeasibility), `remaining_failures_findings.md` (QP fails and timeouts left after brake), `training_stability_findings.md` (why the training does not converge), `qpfail_physical_findings.md` (are the remaining QP fails physically unavoidable), `env_modes_findings.md` (environment modes bounds / moving / spawn), `const_gain_grid_findings.md` (best constant gains per environment mode), `dt_sweep_findings.md` (time-step dependence of the γ plateau).
+`paper_alignment.md` (the 2026-10 alignment of the code with the paper), `joint_limit_findings.md` (joint-box infeasibility), `remaining_failures_findings.md` (QP fails and timeouts left after brake), `training_stability_findings.md` (why the training does not converge), `qpfail_physical_findings.md` (are the remaining QP fails physically unavoidable), `env_modes_findings.md` (environment modes bounds / moving / spawn), `const_gain_grid_findings.md` (best constant gains per environment mode), `dt_sweep_findings.md` (time-step dependence of the γ plateau), `low_beta_mechanism_findings.md` (why low β avoids the moving-obstacle violations).
+
+## 2026-11-30 — Mechanism of the low-β advantage
+
+- Added the logging-only flag `--log-pair-rows` (per-step active pair rows with h, ψ, slack, distance, closing and obstacle speed). Defaults unchanged.
+- 1D model of a robot following a receding obstacle with the rollout's timing (`data/low_beta/sim1d_follow.py`), FR3 reruns of the held-out moving set with 12.3/2.2 and 40/1 with pair logging, and dt 0.01 reruns of 5 violating scenarios.
+- Findings in `low_beta_mechanism_findings.md`: the moving-obstacle violations come from the obstacle being updated before the row is built (offset v_o·dt); high β drives the arm onto the barrier within an encounter, low β does not.
 
 ## 2026-11-30 — dt sweep of the constant gains
 
