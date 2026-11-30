@@ -2,7 +2,14 @@
 
 High-level log of what was done. Results and findings are in the topic documents:
 `per_pair_beta_findings.md` (experiments and analyses), `fallback_findings.md` (runtime fallback), `od_hocbf_findings.md` (optimal-decay controller), `dev_notes.md` (environment, tooling, verification),
-`paper_alignment.md` (the 2026-10 alignment of the code with the paper), `joint_limit_findings.md` (joint-box infeasibility), `remaining_failures_findings.md` (QP fails and timeouts left after brake), `training_stability_findings.md` (why the training does not converge).
+`paper_alignment.md` (the 2026-10 alignment of the code with the paper), `joint_limit_findings.md` (joint-box infeasibility), `remaining_failures_findings.md` (QP fails and timeouts left after brake), `training_stability_findings.md` (why the training does not converge), `qpfail_physical_findings.md` (are the remaining QP fails physically unavoidable).
+
+## 2026-11-30 — Physical feasibility of the remaining QP fails
+
+- For the supervisor meeting on 2026-12-01: classified each QP-fail stop of the best configuration (recover + brake 0.05 + damping 20) as solver failure, all-fail scenario, physically stoppable, certified unstoppable or undetermined. Offline, from the existing dumps (`data/joint_limits/analyze_qpfail_physical.py`).
+- Stoppability test: three braking backup policies (per-joint maximum brake, synchronized stop, short trajectory optimisation), simulated with the rollout's integration within the joint limits. Certificate test: a per-pair necessary condition (closing speed vs. maximum distance deceleration). Both repeated at earlier states and with scaled acceleration limits.
+- Recomputed the 18 scenarios in which all four original controllers stop with a QP fail (`data/joint_limits/all_fail18.txt`).
+- Findings in `qpfail_physical_findings.md`.
 
 ## 2026-11-23 — Training stability
 
