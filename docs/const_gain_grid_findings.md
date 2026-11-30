@@ -81,6 +81,26 @@ Task time on the held-out set (mean of safe successes, s) for per-mode best / 40
 - **In moving,** 40/1 has 1 % violations, against 23 % for 12.3/2.2 and 20 % for the NN.
 - **12.3/2.2 is within noise of 40/1 in the static modes, but not in moving** (−27 points).
 
+## 460 benchmark
+
+Constant 40/1 with the same stack on the original 460 scenarios, compared with the existing runs of the published NN (`data/joint_limits/runs460/brake05_ns20`) and of 12.3/2.2 (`data/train_stab/eval_fixed_12.3_2.2_best`). Script: `data/const_grid/bench460_compare.py`.
+
+| Controller | Safe success | Violation | QP fail | Timeout | Task time [s] (safe successes) | Runs with fallback | Mean intervention |
+|---|---|---|---|---|---|---|---|
+| Constant 40 / 1 | **94.3 %** (434) | 0.0 % | 1.1 % (5) | 4.6 % (21) | 8.60 ± 1.64 | 3.9 % | 25.5 |
+| Published NN | 92.6 % (426) | 0.0 % | 2.8 % (13) | 4.6 % (21) | 8.54 ± 1.42 | 34.3 % | 15.5 |
+| Constant 12.3 / 2.2 | 92.0 % (423) | 0.0 % | 3.0 % (14) | 5.0 % (23) | 8.52 ± 1.41 | 31.5 % | 18.9 |
+
+- **Paired on the same 460 scenarios:**
+  - vs. the published NN: +1.7 points (+0.0 to +3.4), McNemar p = 0.08 (12 runs safe only with 40/1, 4 only with the NN);
+  - vs. 12.3/2.2: +2.4 points (+0.6 to +4.1), p = 0.01.
+- **The gain comes from QP fails:** 9 of the NN's 13 QP fails become safe successes; 4 NN successes become QP fails. Timeouts are unchanged (21 each, 18 of them the same scenarios).
+- **Task time is equal:** +0.08 s on the 422 scenarios both solve.
+- **The fallback is almost never needed** (3.9 % of runs instead of 34 %), because 40/1 rarely fails the G1/G2 check.
+- **Higher intervention:** the safety filter changes the nominal command more on average (25.5 vs. 15.5), the price of the larger γ.
+- **Mean intervention, definition:** per step, ‖ddq_safe − ddq_nom‖₂ (rad/s², 7 joints). Per run, the mean over the steps with a solved QP (`mean_intervention_l2`). The table shows the mean over the runs.
+- **The gain on the benchmark is smaller than on the environment modes,** because the benchmark has no moving obstacles.
+
 ## For the supervisor
 - **One constant is enough.** γ = 40, β = 1 is the best or within noise of the best in every mode on new scenarios. The per-mode optima do not beat it in any mode. The gain direction is the same everywhere: low β (0.5–1), medium to high γ.
 - **The published NN does not beat this constant; the constant beats the NN by 8.5 points pooled.** The whole gap comes from moving, where the NN behaves like 12.3/2.2 (high violations from following receding obstacles). In the static modes NN, 12.3/2.2 and 40/1 are within noise.
