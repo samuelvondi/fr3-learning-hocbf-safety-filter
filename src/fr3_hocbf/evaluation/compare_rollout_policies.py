@@ -67,6 +67,7 @@ from fr3_hocbf.sim.rollout import (
     compute_pair_extras,
     MAX_OBSTACLES,
 )
+from fr3_hocbf.sim.backup import backup_input
 from fr3_hocbf.sim.nominal_controller import nominal_controller_js_standalone
 from fr3_hocbf.sim.qp_data import (
     NUM_PAIR_ROWS,
@@ -479,6 +480,9 @@ def rollout_one_policy(
     revealed: list[int] = []
     argmin_rec: dict = {}
     n_gain_steps = n_override_steps = n_recover_steps = 0  # --const-gains logging
+    use_backup = args.qp_fail_backup == "brake" and mode in JL_MODES  # --qp-fail-backup brake
+    n_backup_steps = n_backup_episodes = n_backup_unsafe = 0
+    prev_backup = False
     # dt-independent options (opt-in): nominal target smoothing time constant, brake horizon in seconds
     nom_alpha = None if args.nominal_target_tau is None else float(1.0 - np.exp(-dt / float(args.nominal_target_tau)))
     brake_n = (None if args.brake_horizon_s is None
@@ -898,12 +902,28 @@ def rollout_one_policy(
             next_dq_arm = dq_arm + ddq_safe * dt
             next_q_arm = q_arm + dq_arm * dt + 0.5 * ddq_safe * (dt ** 2)
 
+        elif use_backup:
+            # --qp-fail-backup brake: apply the first input of the safest brake-to-rest instead of stopping;
+            # the QP is tried again next step. Obstacles are those of this step (moved to k+1).
+            ddq_safe, binfo = backup_input(
+                model, data, q_full, dq_full, next_obstacles, active_links, self_collision_link_pair, d_margin,
+                joint_limits, dt, bool(args.move_obstacles),
+            )
+            n_backup_steps += 1
+            n_backup_episodes += int(not prev_backup)
+            n_backup_unsafe += int(binfo["unsafe"])
+            hard_viol = min_qp_margin = min_g2 = min_bound_margin = float("nan")
+            next_dq_arm = dq_arm + ddq_safe * dt
+            next_q_arm = q_arm + dq_arm * dt + 0.5 * ddq_safe * (dt ** 2)
+
         else:
             # Infeasible hard QP: terminate immediately, no recovery hold
             # (paper Sec. III-C).
             qp_fail_count += 1
             final_status = "QP_FAIL"
             break
+        backup_now = use_backup and not qp_solved
+        prev_backup = backup_now
 
         next_q_full = q_full.copy()
         next_dq_full = dq_full.copy()
@@ -1045,6 +1065,9 @@ def rollout_one_policy(
                 "ddq_safe4": float(ddq_safe[4]),
                 "ddq_safe5": float(ddq_safe[5]),
                 "ddq_safe6": float(ddq_safe[6]),
+                **({"backup_used": bool(backup_now), "backup_policy": binfo["policy"] if backup_now else "",
+                    "backup_pred_min_h": float(binfo["pred_min_h"]) if backup_now else float("nan")}
+                   if use_backup else {}),
             }
         )
 
@@ -1096,7 +1119,7 @@ def rollout_one_policy(
     direct_q_dist = float(np.linalg.norm(final_q_arm - q0_arm))
     path_inefficiency = float(path_length_q / max(direct_q_dist, 1e-12))
     mean_squared_jerk = float(np.mean(jerk_sq_values)) if jerk_sq_values else 0.0
-    mean_intervention = float(sum_intervention / max(1, num_steps - qp_fail_count))
+    mean_intervention = float(sum_intervention / max(1, num_steps - qp_fail_count - n_backup_steps))
     mean_solve_time = float(sum_solve_time / max(1, num_steps))
 
     if not success and qp_fail_count > 0:
@@ -1158,6 +1181,9 @@ def rollout_one_policy(
                         "brake_peak_steps_max": int(max(brake_peaks)) if brake_peaks else -1})
     if args.nominal_target_tau is not None:
         summary["nominal_alpha"] = float(nom_alpha)
+    if use_backup:
+        summary.update({"backup_steps": int(n_backup_steps), "backup_episodes": int(n_backup_episodes),
+                        "backup_unsafe": int(n_backup_unsafe)})
     if args.const_gains is not None and n_gain_steps:
         summary.update({
             "const_gamma": float(args.const_gains[0]),
@@ -1321,6 +1347,10 @@ def main():
     parser.add_argument("--log-obstacles", action="store_true",
                         help="Logging only: env/argmin/spawn summary columns and a per-step obstacle CSV "
                              "(<out-prefix>_obstacles.csv).")
+    parser.add_argument("--qp-fail-backup", choices=("stop", "brake"), default="stop",
+                        help="nn_g12_fallback(_recover) only. stop (default): an infeasible hard QP ends the run. brake: "
+                             "apply the first input of a brake-to-rest (per-joint max deceleration, else synchronized stop, "
+                             "checked against all pairs) and retry the QP next step.")
     parser.add_argument("--log-pair-rows", action="store_true",
                         help="Logging only: per step, the active HOCBF pair rows and the argmin-h pair (h, Lf_h, psi, "
                              "beta, row slack, surface distance, closing speed, obstacle normal speed) to <out-prefix>_pairs.csv.")

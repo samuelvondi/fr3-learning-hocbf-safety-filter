@@ -2,7 +2,14 @@
 
 High-level log of what was done. Results and findings are in the topic documents:
 `per_pair_beta_findings.md` (experiments and analyses), `fallback_findings.md` (runtime fallback), `od_hocbf_findings.md` (optimal-decay controller), `dev_notes.md` (environment, tooling, verification),
-`paper_alignment.md` (the 2026-10 alignment of the code with the paper), `joint_limit_findings.md` (joint-box infeasibility), `remaining_failures_findings.md` (QP fails and timeouts left after brake), `training_stability_findings.md` (why the training does not converge), `qpfail_physical_findings.md` (are the remaining QP fails physically unavoidable), `env_modes_findings.md` (environment modes bounds / moving / spawn), `const_gain_grid_findings.md` (best constant gains per environment mode), `dt_sweep_findings.md` (time-step dependence of the γ plateau), `low_beta_mechanism_findings.md` (why low β avoids the moving-obstacle violations).
+`paper_alignment.md` (the 2026-10 alignment of the code with the paper), `joint_limit_findings.md` (joint-box infeasibility), `remaining_failures_findings.md` (QP fails and timeouts left after brake), `training_stability_findings.md` (why the training does not converge), `qpfail_physical_findings.md` (are the remaining QP fails physically unavoidable), `env_modes_findings.md` (environment modes bounds / moving / spawn), `const_gain_grid_findings.md` (best constant gains per environment mode), `dt_sweep_findings.md` (time-step dependence of the γ plateau), `low_beta_mechanism_findings.md` (why low β avoids the moving-obstacle violations), `remaining_failures_40_1_findings.md` (what is left with constant 40/1; braking backup).
+
+## 2026-11-30 — Remaining failures with 40/1 and a braking backup
+
+- Classified the remaining timeouts and QP fails of constant 40/1 on the 460 and the held-out env modes (`data/remaining_40_1/`). Fixed `analyze_qpfail_physical.py` to load the run's own scenario file.
+- Added the opt-in flag `--qp-fail-backup {stop,brake}` (`src/fr3_hocbf/sim/backup.py`): on an infeasible QP, brake to rest (per-joint maximum brake, else synchronized stop, predicted against all pairs) and retry the QP instead of ending the run. Flag off bit-identical; ran it on all QP-fail runs of 40/1 and of the NN stack.
+- Deadlock analysis (geometry, one 3D plot) and a reading of van Wijk et al. 2025 (closed-form backup CBF).
+- Findings in `remaining_failures_40_1_findings.md`.
 
 ## 2026-11-30 — Mechanism of the low-β advantage
 
