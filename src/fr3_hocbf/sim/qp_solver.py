@@ -74,6 +74,8 @@ def solve_hocbf_qp_standalone(
         p2 = data.oMf[end_frame_id].translation
 
         for obs_idx, obs_item in enumerate(current_obstacles_list_sim):
+            if not obs_item.get("visible", True):  # hidden spawn obstacle = padded slot
+                continue
             J_start = pin.getFrameJacobian(
                 model, data, start_frame_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
             )[:3, :]

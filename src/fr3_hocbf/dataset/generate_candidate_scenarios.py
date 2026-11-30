@@ -150,6 +150,288 @@ def get_link_endpoint_positions(q):
         positions[name] = data.oMf[frame_id].translation
     return positions
 
+
+# ---------------------------------------------------------------------------------------------
+# Environment modes (opt-in, --env-mode != default). The default path in main() is untouched and
+# draws no extra random numbers; these functions are only called in the non-default modes.
+# ---------------------------------------------------------------------------------------------
+MAX_OBSTACLES = 5  # fixed slot layout of the QP rows / NN input (sim/rollout.py)
+WORKSPACE_LO = np.array([X_RANGE[0], Y_RANGE[0], Z_RANGE[0]])
+WORKSPACE_HI = np.array([X_RANGE[1], Y_RANGE[1], Z_RANGE[1]])
+# Unmodelled base: fr3_link0 + fr3_link1 are not in LINKS_DEF, so contact there is never detected.
+# The URDF puts joint 1 / the first modelled capsule (link2_base) at z = 0.333 on the base axis; the
+# collision meshes are not in the repo, so the radius is an assumption (FR3 base footprint ~0.2 m).
+BASE_CAPSULE = (np.array([0.0, 0.0, 0.0]), np.array([0.0, 0.0, 0.333]), 0.11)
+
+ENV_DEFAULTS = {
+    "bounds": dict(radius_range=RADIUS_RANGE, max_capsule_length=MAX_CAPSULE_LENGTH,
+                   num_obstacles_range=NUM_OBSTACLES_RANGE, obstacle_dist="uniform"),
+    "moving": dict(n_moving_range=[1, 2], speed_range=[0.05, 0.25], crossing_time_range=[1.0, 4.0]),
+    "spawn": dict(spawn_time_range=[1.0, 4.0], spawn_moving=False, speed_range=[0.05, 0.25], spawn_candidates=20),
+}
+PATH_S_RANGE = [0.2, 0.8]       # bounds/path: obstacle centre on the EE start->goal segment
+PATH_SIGMA = 0.10
+MOVING_S_RANGE = [0.3, 0.8]     # moving: crossing point
+GOAL_CLEARANCE = 0.10           # moving/spawn: goal to obstacle surface over the sweep
+SWEEP_DT = 0.02
+GOAL_SWEEP_S = 10.0
+ROBOT_SWEEP_S = 1.0             # robot frozen at Q_INITIAL
+ROBOT_SWEEP_CLEARANCE = 0.10
+BASE_SWEEP_S = 60.0             # whole episode (max_sim_duration_s)
+BASE_CLEARANCE = 0.05
+
+
+def _unit(v):
+    return v / np.linalg.norm(v)
+
+
+def _seg_dist(p1, p2, q1, q2):
+    """Exact segment-segment distance (sim geometry). get_closest_points_between_segments above is not exact
+    (wrong for ~18 % of random segment pairs, unclamped for point segments); the default path keeps it so that
+    default YAMLs stay byte-identical, the env modes use this one."""
+    from fr3_hocbf.sim.geometry import closest_points_between_segments
+    c1, c2, _, _ = closest_points_between_segments(np.asarray(p1, float), np.asarray(p2, float),
+                                                   np.asarray(q1, float), np.asarray(q2, float))
+    return float(np.linalg.norm(c1 - c2))
+
+
+def _capsules_collide(p1_A, p2_A, r_A, p1_B, p2_B, r_B):
+    """check_capsule_capsule_collision with the exact distance (same margin: dist^2 < (r_A + r_B)^2 + 0.02)."""
+    return _seg_dist(p1_A, p2_A, p1_B, p2_B) ** 2 < (r_A + r_B) ** 2 + 0.02
+
+
+def _in_box(*pts):
+    return all(np.all(p >= WORKSPACE_LO) and np.all(p <= WORKSPACE_HI) for p in pts)
+
+
+def _collides_initial_robot(p1, p2, radius, initial_endpoint_positions):
+    for link_def in LINKS_DEF:
+        a, b = initial_endpoint_positions[link_def['start_frame_name']], initial_endpoint_positions[link_def['end_frame_name']]
+        if _capsules_collide(a, b, link_def['radius'], p1, p2, radius):
+            return True
+    return False
+
+
+def _shape_around(centre, max_len):
+    """Sphere (p1 = p2 = centre) or capsule of random length/orientation centred on centre (50/50)."""
+    if random.random() < 0.5:
+        return centre.copy(), centre.copy()
+    half = 0.5 * random.uniform(0.1, max_len) * _unit(np.random.randn(3))
+    return centre - half, centre + half
+
+
+def _sweep_ok(p1, p2, radius, v, goal_pos, initial_endpoint_positions, goal_check=True, robot_check=True):
+    """Swept checks of a constant-velocity obstacle (p1, p2 at t = 0)."""
+    base_a, base_b, base_r = BASE_CAPSULE
+    for t in np.arange(0.0, BASE_SWEEP_S + 1e-9, SWEEP_DT):
+        a, b = p1 + v * t, p2 + v * t
+        if _seg_dist(base_a, base_b, a, b) - base_r - radius < BASE_CLEARANCE:
+            return False
+        if goal_check and t <= GOAL_SWEEP_S + 1e-9 and _seg_dist(goal_pos, goal_pos, a, b) - radius < GOAL_CLEARANCE:
+            return False
+        if robot_check and t <= ROBOT_SWEEP_S + 1e-9:
+            for link_def in LINKS_DEF:
+                ra, rb = initial_endpoint_positions[link_def['start_frame_name']], initial_endpoint_positions[link_def['end_frame_name']]
+                if _seg_dist(ra, rb, a, b) - link_def['radius'] - radius < ROBOT_SWEEP_CLEARANCE:
+                    return False
+        if np.all(v == 0):
+            break  # static: one evaluation suffices
+    return True
+
+
+def _sample_static(goal_pos, prm, initial_endpoint_positions, initial_ee_pos):
+    """One static obstacle as in the default generator; obstacle_dist 'path' samples the centre on the path."""
+    rr, max_len = prm["radius_range"], prm["max_capsule_length"]
+    for _ in range(MAX_TRIES_PER_OBSTACLE):
+        if prm["obstacle_dist"] == "path":
+            s = random.uniform(*PATH_S_RANGE)
+            centre = initial_ee_pos + s * (goal_pos - initial_ee_pos) + np.random.randn(3) * PATH_SIGMA
+            p1, p2 = _shape_around(centre, max_len)
+            p1, p2 = np.clip(p1, WORKSPACE_LO, WORKSPACE_HI), np.clip(p2, WORKSPACE_LO, WORKSPACE_HI)
+        else:
+            is_sphere = random.random() < 0.5
+            p1 = np.array([random.uniform(X_RANGE[0], X_RANGE[1]), random.uniform(Y_RANGE[0], Y_RANGE[1]), random.uniform(Z_RANGE[0], Z_RANGE[1])])
+            p2 = p1 if is_sphere else p1 + random.uniform(0.1, max_len) * _unit(np.random.randn(3))
+            p2 = np.clip(p2, WORKSPACE_LO, WORKSPACE_HI)
+        radius = round(random.uniform(rr[0], rr[1]), 4)
+        if _collides_initial_robot(p1, p2, radius, initial_endpoint_positions):
+            continue
+        if prm["obstacle_dist"] == "path":
+            return p1, p2, radius  # relevant by construction
+        for link_def in LINKS_DEF:
+            a, b = initial_endpoint_positions[link_def['start_frame_name']], initial_endpoint_positions[link_def['end_frame_name']]
+            if _seg_dist(a, b, p1, p2) < radius + RELEVANCE_DISTANCE_THRESHOLD:
+                return p1, p2, radius
+        if _seg_dist(initial_ee_pos, goal_pos, p1, p2) < radius:
+            return p1, p2, radius
+    return None
+
+
+def _sample_crossing_velocity(goal_pos, initial_ee_pos, speed_range):
+    u = _unit(goal_pos - initial_ee_pos)
+    d = np.random.randn(3)
+    d = _unit(d - np.dot(d, u) * u)  # crosses the path: no component along it
+    return random.uniform(*speed_range) * d
+
+
+def _sample_moving(goal_pos, prm, initial_endpoint_positions, initial_ee_pos):
+    for _ in range(MAX_TRIES_PER_OBSTACLE):
+        s = random.uniform(*MOVING_S_RANGE)
+        t_c = random.uniform(*prm["crossing_time_range"])
+        v = _sample_crossing_velocity(goal_pos, initial_ee_pos, prm["speed_range"])
+        c1, c2 = _shape_around(initial_ee_pos + s * (goal_pos - initial_ee_pos), MAX_CAPSULE_LENGTH)
+        radius = round(random.uniform(RADIUS_RANGE[0], RADIUS_RANGE[1]), 4)
+        p1, p2 = c1 - v * t_c, c2 - v * t_c
+        if not _in_box(p1, p2) or _collides_initial_robot(p1, p2, radius, initial_endpoint_positions):
+            continue
+        if _sweep_ok(p1, p2, radius, v, goal_pos, initial_endpoint_positions):
+            return p1, p2, radius, v, {"crossing_s": s, "crossing_time_s": t_c}
+    return None
+
+
+def _sample_spawn(goal_pos, prm, initial_endpoint_positions, initial_ee_pos, t_spawn):
+    """Spawned obstacle placed with the same rules as a static default obstacle (uniform in the workspace box,
+    no collision with the robot at Q_INITIAL, relevance check, goal check; exact distances). This is its pose
+    at the spawn time. The distance to the moving arm at spawn time is the runtime spawn guard (--spawn-min-dist)."""
+    for _ in range(MAX_TRIES_PER_OBSTACLE):
+        r = _sample_static(goal_pos, ENV_DEFAULTS["bounds"], initial_endpoint_positions, initial_ee_pos)
+        if r is None:
+            return None
+        q1, q2, radius = r
+        if _capsules_collide(goal_pos, goal_pos, 0.02, q1, q2, radius):  # default goal check
+            continue
+        if not prm["spawn_moving"]:
+            return q1, q2, radius, np.zeros(3)
+        # --spawn-moving: the pose above is the pose at t_spawn; it moves from t = 0 on (hidden until t_spawn)
+        v = _sample_crossing_velocity(goal_pos, initial_ee_pos, prm["speed_range"])
+        p1, p2 = q1 - v * t_spawn, q2 - v * t_spawn
+        if _sweep_ok(p1, p2, radius, v, goal_pos, initial_endpoint_positions, robot_check=False):
+            return p1, p2, radius, v
+    return None
+
+
+def _obstacle_yaml(j, p1, p2, radius, v=None, spawn_time_s=None):
+    d = {
+        'name': f"obstacle_{j}",
+        'pose_start': {'position': [round(x, 4) for x in np.asarray(p1).tolist()]},
+        'pose_end': {'position': [round(x, 4) for x in np.asarray(p2).tolist()]},
+        'size': {'radius': radius},
+        'velocity': {'linear': [0.0, 0.0, 0.0] if v is None else [round(float(x), 5) for x in v]},
+    }
+    if spawn_time_s is not None:
+        d['spawn_time_s'] = float(spawn_time_s)
+    return d
+
+
+def generate_env_mode(args, prm, full_output_dir, initial_endpoint_positions, initial_ee_pos):
+    mode = args.env_mode
+    static_prm = ENV_DEFAULTS["bounds"] | (prm if mode == "bounds" else {})
+    nr = static_prm["num_obstacles_range"]
+    generated_count = 0
+    while generated_count < NUM_SCENARIOS:
+        goal_pos = np.array([random.uniform(GOAL_X_RANGE[0], GOAL_X_RANGE[1]),
+                             random.uniform(GOAL_Y_RANGE[0], GOAL_Y_RANGE[1]),
+                             random.uniform(GOAL_Z_RANGE[0], GOAL_Z_RANGE[1])])
+        # same EE-start / goal separation check as the default generator
+        if check_capsule_capsule_collision(initial_ee_pos, initial_ee_pos, 0.03, goal_pos, goal_pos, 0.1):
+            continue
+        n_obs = random.randint(nr[0], nr[1])
+        n_moving = random.randint(*prm["n_moving_range"]) if mode == "moving" else 0
+        n_moving = min(n_moving, n_obs)
+        n_static = n_obs - n_moving
+        if mode == "spawn":
+            n_static = min(n_obs, MAX_OBSTACLES - 1)
+        obstacles, extra, ok = [], [], True
+        for j in range(n_static):
+            r = _sample_static(goal_pos, static_prm, initial_endpoint_positions, initial_ee_pos)
+            if r is None:
+                ok = False; break
+            p1, p2, radius = r
+            if _capsules_collide(goal_pos, goal_pos, 0.02, p1, p2, radius):  # default goal check (exact distance)
+                ok = False; break
+            obstacles.append(_obstacle_yaml(j, p1, p2, radius))
+        for _ in range(n_moving if ok else 0):
+            r = _sample_moving(goal_pos, prm, initial_endpoint_positions, initial_ee_pos)
+            if r is None:
+                ok = False; break
+            p1, p2, radius, v, info = r
+            obstacles.append(_obstacle_yaml(len(obstacles), p1, p2, radius, v))
+            extra.append({"obstacle": len(obstacles) - 1, **{k: round(float(x), 4) for k, x in info.items()}})
+        if ok and mode == "spawn":
+            # K candidates, each placed by the static rules; at spawn time the runtime tries them in order and
+            # reveals the first one that passes the spawn guard (validity depends on the arm state then).
+            t_spawn = round(random.uniform(*prm["spawn_time_range"]), 4)
+            cands = []
+            for _ in range(int(prm["spawn_candidates"])):
+                r = _sample_spawn(goal_pos, prm, initial_endpoint_positions, initial_ee_pos, t_spawn)
+                if r is None:
+                    ok = False; break
+                cands.append(r)
+            if ok:
+                p1, p2, radius, v = cands[0]
+                ob = _obstacle_yaml(len(obstacles), p1, p2, radius, v, t_spawn)
+                ob['spawn_candidates'] = [
+                    {'pose_start': [round(x, 4) for x in np.asarray(c[0]).tolist()],
+                     'pose_end': [round(x, 4) for x in np.asarray(c[1]).tolist()],
+                     'radius': c[2], 'velocity': [round(float(x), 5) for x in c[3]]}
+                    for c in cands[1:]]
+                obstacles.append(ob)
+        if not ok:
+            continue
+        assert len(obstacles) <= MAX_OBSTACLES
+
+        scenario_name = f"scenario_{generated_count:04d}"
+        env = {"mode": mode, "seed": int(args.seed),
+               "params": {k: (list(v) if isinstance(v, (list, tuple)) else v) for k, v in
+                          (static_prm if mode == "bounds" else prm).items()}}
+        if extra:
+            env["moving"] = extra
+        scenario_data = {
+            'hocbf_controller': {
+                'ros__parameters': {
+                    'goal_ee_pos': [round(x, 4) for x in goal_pos.tolist()],
+                    'gamma_js': 2.0,
+                    'beta_js': 3.0,
+                    'd_margin': 0.0,
+                    'output_data_basename': scenario_name,
+                    'goal_maintolerance_m': 0.02,
+                    'goal_settle_time_s': 1.5,
+                    'max_sim_duration_s': 60.0
+                }
+            },
+            'obstacles': obstacles,
+            'env': env,
+        }
+        with open(os.path.join(full_output_dir, f"{scenario_name}.yaml"), 'w') as f:
+            yaml.dump(scenario_data, f, default_flow_style=False, sort_keys=False)
+        generated_count += 1
+    print(f"Successfully generated {generated_count} scenario files (env mode {mode}).")
+
+
+def _env_params(args, parser):
+    """Mode parameters from the flags; flags of another mode (or any in default mode) are an error."""
+    owner = {"radius_range": "bounds", "max_capsule_length": "bounds", "num_obstacles_range": "bounds",
+             "obstacle_dist": "bounds", "n_moving_range": "moving", "spawn_time_range": "spawn",
+             "spawn_moving": "spawn", "spawn_candidates": "spawn"}
+    for key, mode in owner.items():
+        val = getattr(args, key)
+        if val not in (None, False) and args.env_mode != mode:
+            parser.error(f"--{key.replace('_', '-')} needs --env-mode {mode}")
+    if args.env_mode == "default":
+        return None
+    prm = dict(ENV_DEFAULTS[args.env_mode])
+    for key in prm:
+        val = getattr(args, key, None)
+        if val not in (None, False):
+            prm[key] = val
+    if args.env_mode == "bounds":
+        lo, hi = prm["num_obstacles_range"]
+        if not 1 <= lo <= hi <= MAX_OBSTACLES:
+            parser.error(f"--num-obstacles-range must lie in [1, {MAX_OBSTACLES}] (fixed slot layout; raising "
+                         "MAX_OBSTACLES needs new feature stats and retraining)")
+    return prm
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Generate a fresh general candidate scenario pool for FR3 fullpool construction."
@@ -177,7 +459,21 @@ def main():
         action="store_true",
         help="Allow deleting an existing output directory before generation.",
     )
+    parser.add_argument("--env-mode", choices=["default", "bounds", "moving", "spawn"], default="default",
+                        help="Environment mode. default: unchanged generator (byte-identical YAMLs). The other modes "
+                             "write a top-level env: block.")
+    parser.add_argument("--radius-range", type=float, nargs=2, default=None, help="bounds: obstacle radius range (m).")
+    parser.add_argument("--max-capsule-length", type=float, default=None, help="bounds: maximum capsule length (m).")
+    parser.add_argument("--num-obstacles-range", type=int, nargs=2, default=None, help="bounds: obstacle count range (max 5).")
+    parser.add_argument("--obstacle-dist", choices=["uniform", "path"], default=None,
+                        help="bounds: uniform in the workspace box (default) or centred on the EE start->goal segment.")
+    parser.add_argument("--n-moving-range", type=int, nargs=2, default=None, help="moving: number of moving obstacles.")
+    parser.add_argument("--spawn-time-range", type=float, nargs=2, default=None, help="spawn: spawn time range (s).")
+    parser.add_argument("--spawn-moving", action="store_true", help="spawn: the spawned obstacle moves (off by default).")
+    parser.add_argument("--spawn-candidates", type=int, default=None,
+                        help="spawn: number of random candidates (static rules) tried in order at spawn time (default 20).")
     args = parser.parse_args()
+    env_prm = _env_params(args, parser)
     _load_robot()
 
     global NUM_SCENARIOS, OUTPUT_DIR
@@ -214,6 +510,9 @@ def main():
 
         initial_endpoint_positions = get_link_endpoint_positions(Q_INITIAL)
     initial_ee_pos = initial_endpoint_positions[EE_FRAME_NAME]
+    if env_prm is not None:
+        generate_env_mode(args, env_prm, full_output_dir, initial_endpoint_positions, initial_ee_pos)
+        return
     
     generated_count = 0
     while generated_count < NUM_SCENARIOS:

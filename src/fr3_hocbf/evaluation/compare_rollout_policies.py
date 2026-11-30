@@ -62,6 +62,9 @@ from fr3_hocbf.sim.rollout import (
     update_obstacles,
     compute_all_pair_terms,
     compute_barrier_metrics,
+    has_spawn,
+    spawn_update,
+    MAX_OBSTACLES,
 )
 from fr3_hocbf.sim.nominal_controller import nominal_controller_js_standalone
 from fr3_hocbf.sim.qp_data import (
@@ -411,6 +414,7 @@ def rollout_one_policy(
     pp_log: list[dict] | None = None,
     od_log: list[dict] | None = None,
     jl_log: list[dict] | None = None,
+    obs_log: list[dict] | None = None,
 ) -> tuple[dict, list[dict]]:
     model = context["model"]
     data = model.createData()
@@ -460,6 +464,14 @@ def rollout_one_policy(
     jl_brake_joints = 0
     jl_clip_steps = 0  # steps where no braking-viable u existed inside the box (bound clipped)
     jl_stop = ""
+    # env modes: the spawn update is behaviour of spawn scenarios only; the rest is opt-in logging.
+    spawn = has_spawn(obstacles)
+    if spawn and not args.move_obstacles:
+        raise ValueError(f"{scenario_path}: spawned obstacles need --move-obstacles (the obstacle clock).")
+    spawn_info = {"spawn_step": -1, "spawn_dist": float("nan"), "spawn_h": float("nan"), "spawn_psi": float("nan"),
+                  "spawn_status": "", "spawn_candidate": -1}
+    revealed: list[int] = []
+    argmin_rec: dict = {}
 
     t_rollout_start = time.time()
 
@@ -471,6 +483,9 @@ def rollout_one_policy(
 
         # Match fr3_hocbf/sim/rollout.py convention: move obstacles before geometry/QP.
         next_obstacles = update_obstacles(obstacles, dt) if args.move_obstacles else clone_obstacles(obstacles)
+        if spawn:
+            revealed = spawn_update(next_obstacles, model, data, q_full, active_links, dt,
+                                    float(args.spawn_min_dist), float(args.spawn_defer_max_s))
 
         all_pair_terms = compute_all_pair_terms(
             model=model,
@@ -673,6 +688,16 @@ def rollout_one_policy(
         # nn_g12_fallback_recover: rows that already have psi_j < 0 get a large beta, so that
         # psi_dot_j >= -beta*psi_j forces psi_j back up (beta ~ 0 would only stop it falling).
         # p2 stays scalar in the step log; the QP gets the per-row vector.
+        if revealed:
+            # Spawn step: h / psi of the new obstacle's link rows with this step's gamma (logging).
+            j = revealed[0]
+            r = np.arange(len(active_links)) * MAX_OBSTACLES + j
+            h_sp = np.asarray(all_pair_terms["h_all"], dtype=float)[r]
+            spawn_info.update(spawn_step=k, spawn_dist=float(next_obstacles[j]["spawn_dist"]),
+                              spawn_candidate=int(next_obstacles[j]["spawn_candidate"]),
+                              spawn_h=float(np.min(h_sp)),
+                              spawn_psi=float(np.min(np.asarray(all_pair_terms["Lf_h_all"], dtype=float)[r]
+                                                     + float(p1) * h_sp)))
         p2_qp = p2
         recover_rows = 0
         if mode == "nn_g12_fallback_recover":
@@ -862,6 +887,17 @@ def rollout_one_policy(
         min_psi = float(metrics["min_psi"])
         min_dist = float(metrics["min_dist"])
 
+        if args.log_obstacles and min_h < min_h_overall:
+            argmin_rec = {"min_h_step": k, **{key: metrics[key] for key in (
+                "min_h_link", "min_h_obs", "min_h_link_vn", "min_h_obs_vn", "min_h_obs_speed")}}
+        if args.log_obstacles and obs_log is not None:
+            for j, ob in enumerate(next_obstacles):
+                obs_log.append({
+                    "scenario": Path(scenario_path).stem, "mode": mode, "step": k, "obs": j,
+                    "visible": bool(ob.get("visible", True)), "radius": float(ob["radius"]),
+                    **{f"p0_{a}": float(ob["pose_start"][i]) for i, a in enumerate("xyz")},
+                    **{f"p1_{a}": float(ob["pose_end"][i]) for i, a in enumerate("xyz")},
+                })
         min_h_overall = min(min_h_overall, min_h)
         min_psi_overall = min(min_psi_overall, min_psi)
         min_dist_overall = min(min_dist_overall, min_dist)
@@ -1074,6 +1110,24 @@ def rollout_one_policy(
         "initial_beta": initial_beta,
         "d_margin": d_margin,
     }
+    if args.log_obstacles:
+        env = scenario.get("env") or {}
+        if spawn:
+            sp = next(ob for ob in obstacles if "spawn_time_s" in ob)
+            spawn_info["spawn_status"] = sp["spawn_status"]
+            if sp["spawn_status"] == "skipped":
+                spawn_info["spawn_dist"] = float(sp["spawn_dist"])
+        summary.update({
+            "env_mode": env.get("mode", "default"),
+            "n_obstacles": len(scenario["obstacles"]),
+            "min_h_step": argmin_rec.get("min_h_step", -1),
+            "min_h_link": argmin_rec.get("min_h_link", ""),
+            "min_h_obs": argmin_rec.get("min_h_obs", ""),
+            "min_h_link_vn": argmin_rec.get("min_h_link_vn", float("nan")),
+            "min_h_obs_vn": argmin_rec.get("min_h_obs_vn", float("nan")),
+            "min_h_obs_speed": argmin_rec.get("min_h_obs_speed", float("nan")),
+            **spawn_info,
+        })
 
     return summary, rows
 
@@ -1199,6 +1253,14 @@ def main():
     parser.add_argument("--max-steps", type=int, default=None, help="Debug cap. Default uses scenario max_sim_duration_s")
     parser.add_argument("--limit-scenarios", type=int, default=None)
     parser.add_argument("--move-obstacles", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--log-obstacles", action="store_true",
+                        help="Logging only: env/argmin/spawn summary columns and a per-step obstacle CSV "
+                             "(<out-prefix>_obstacles.csv).")
+    parser.add_argument("--spawn-min-dist", type=float, default=0.10,
+                        help="Spawned obstacles (env mode spawn): defer the spawn while the surface distance to a "
+                             "link is below this (m).")
+    parser.add_argument("--spawn-defer-max-s", type=float, default=1.0,
+                        help="Spawned obstacles: skip the spawn after this much deferral (s).")
 
     parser.add_argument("--eps-abs", type=float, default=1e-5)
     parser.add_argument("--eps-rel", type=float, default=1e-5)
@@ -1265,6 +1327,7 @@ def main():
     all_pp_rows: list[dict] = []
     all_od_rows: list[dict] = []
     all_jl_rows: list[dict] = []
+    all_obs_rows: list[dict] = []
 
     total_t0 = time.time()
     for scen_i, scenario_path in enumerate(scenario_paths):
@@ -1280,6 +1343,7 @@ def main():
                 pp_log=all_pp_rows,
                 od_log=all_od_rows,
                 jl_log=all_jl_rows,
+                obs_log=all_obs_rows,
             )
             all_summaries.append(summary)
             all_rows.extend(rows)
@@ -1308,6 +1372,10 @@ def main():
         od_rows_csv = f"{args.out_prefix}_od_steps.csv"
         write_csv(od_rows_csv, all_od_rows)
         print(f"wrote od step CSV:  {od_rows_csv}")
+    if all_obs_rows:
+        obs_rows_csv = f"{args.out_prefix}_obstacles.csv"
+        write_csv(obs_rows_csv, all_obs_rows)
+        print(f"wrote obstacle CSV: {obs_rows_csv}")
     if all_jl_rows:
         jl_rows_csv = f"{args.out_prefix}_jl.csv"
         write_csv(jl_rows_csv, all_jl_rows)

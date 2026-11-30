@@ -2,7 +2,17 @@
 
 High-level log of what was done. Results and findings are in the topic documents:
 `per_pair_beta_findings.md` (experiments and analyses), `fallback_findings.md` (runtime fallback), `od_hocbf_findings.md` (optimal-decay controller), `dev_notes.md` (environment, tooling, verification),
-`paper_alignment.md` (the 2026-10 alignment of the code with the paper), `joint_limit_findings.md` (joint-box infeasibility), `remaining_failures_findings.md` (QP fails and timeouts left after brake), `training_stability_findings.md` (why the training does not converge), `qpfail_physical_findings.md` (are the remaining QP fails physically unavoidable).
+`paper_alignment.md` (the 2026-10 alignment of the code with the paper), `joint_limit_findings.md` (joint-box infeasibility), `remaining_failures_findings.md` (QP fails and timeouts left after brake), `training_stability_findings.md` (why the training does not converge), `qpfail_physical_findings.md` (are the remaining QP fails physically unavoidable), `env_modes_findings.md` (environment modes bounds / moving / spawn).
+
+## 2026-11-30 — Environment modes (bounds / moving / spawn), smoke tests
+
+- From the 2026-11-24 meeting: added opt-in environment modes to the scenario generator (`--env-mode bounds|moving|spawn` with flags; `env:` block in the YAML). The default stays byte-identical.
+- Loader: error for more than 5 obstacles; optional `spawn_time_s`. Spawn runtime: hidden obstacles are treated as padded slots until spawn, with a spawn guard. Guards in the training / differentiable path. Logging-only `--log-obstacles` (argmin pair, spawn columns, per-step obstacle CSV).
+- Checked that default is unchanged: YAMLs byte-identical, 3 benchmark scenarios bit-identical, `verify.sh quick/eval` same result as HEAD.
+- Smoke pipeline in `data/env_smoke/` (static checks, 3D plots, finite-difference check, PD-only, 20 PD-failed runs per preset with constant gains).
+- Found a pre-existing bug in the generator's segment distance; the new modes use the exact sim distance, default is unchanged.
+- Spawn placement changed to the static-obstacle rules, with 20 candidates per scenario tried in order at spawn time (the first version on the EE path was almost always skipped by the spawn guard). Spawn statistics count only runs where the obstacle spawned.
+- Findings in `env_modes_findings.md`.
 
 ## 2026-11-30 — Physical feasibility of the remaining QP fails
 

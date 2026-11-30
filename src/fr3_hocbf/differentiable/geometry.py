@@ -646,6 +646,9 @@ def obstacles_to_torch(
     """
     Convenience helper to convert scenario/rollout obstacle dicts into torch-friendly dicts.
     """
+    if any(float(obs.get("spawn_time_s", 0.0)) > 0.0 for obs in obstacles):
+        raise NotImplementedError("spawned obstacles (spawn_time_s > 0, env mode spawn) are not supported "
+                                  "by the training / differentiable path yet")
     out = []
     for obs in obstacles:
         out.append(

@@ -6,7 +6,7 @@ import yaml
 import numpy as np
 import pinocchio as pin
 
-from fr3_hocbf.sim.geometry import CapsuleKinematics, compute_pair_geometry
+from fr3_hocbf.sim.geometry import CapsuleKinematics, closest_points_between_segments, compute_pair_geometry
 from fr3_hocbf.sim.nominal_controller import nominal_controller_js_standalone
 from fr3_hocbf.sim.qp_data import get_joint_limits
 from fr3_hocbf.sim.qp_solver import (
@@ -143,16 +143,31 @@ def load_scenario_yaml(scenario_path):
         if "pose_end" in obs:
             pose_end = np.array(obs["pose_end"]["position"], dtype=float)
 
-        obstacles.append(
-            {
-                "pose_start": pose_start,
-                "pose_end": pose_end,
-                "radius": float(obs["size"]["radius"]),
-                "velocity": np.array(obs["velocity"]["linear"], dtype=float),
-            }
+        item = {
+            "pose_start": pose_start,
+            "pose_end": pose_end,
+            "radius": float(obs["size"]["radius"]),
+            "velocity": np.array(obs["velocity"]["linear"], dtype=float),
+        }
+        spawn_time_s = float(obs.get("spawn_time_s", 0.0))
+        if spawn_time_s > 0.0:
+            # env mode spawn: invisible (padded slot) until spawn_update() reveals it.
+            item.update(SPAWN_INIT, spawn_time_s=spawn_time_s)
+            # alternative candidates (t = 0 poses), tried after the main entry at spawn time
+            item["spawn_candidates"] = tuple(
+                {"pose_start": np.array(c["pose_start"], dtype=float), "pose_end": np.array(c["pose_end"], dtype=float),
+                 "radius": float(c["radius"]), "velocity": np.array(c.get("velocity", [0.0, 0.0, 0.0]), dtype=float)}
+                for c in obs.get("spawn_candidates", []))
+        obstacles.append(item)
+
+    if len(obstacles) > MAX_OBSTACLES:
+        raise ValueError(
+            f"{scenario_path}: {len(obstacles)} obstacles, but the fixed slot layout supports at most "
+            f"MAX_OBSTACLES = {MAX_OBSTACLES}; the extra obstacles would be ignored by the QP."
         )
 
     return {
+        "env": config.get("env"),
         "goal_ee_pos": goal_ee_pos,
         "gamma": gamma,
         "beta": beta,
@@ -168,14 +183,16 @@ def load_scenario_yaml(scenario_path):
 def clone_obstacles(obstacles):
     cloned = []
     for obs in obstacles:
-        cloned.append(
-            {
-                "pose_start": np.array(obs["pose_start"], dtype=float).copy(),
-                "pose_end": np.array(obs["pose_end"], dtype=float).copy(),
-                "radius": float(obs["radius"]),
-                "velocity": np.array(obs["velocity"], dtype=float).copy(),
-            }
-        )
+        item = {
+            "pose_start": np.array(obs["pose_start"], dtype=float).copy(),
+            "pose_end": np.array(obs["pose_end"], dtype=float).copy(),
+            "radius": float(obs["radius"]),
+            "velocity": np.array(obs["velocity"], dtype=float).copy(),
+        }
+        for key in SPAWN_KEYS:  # present only for spawned obstacles (env mode spawn)
+            if key in obs:
+                item[key] = obs[key]
+        cloned.append(item)
     return cloned
 
 
@@ -184,7 +201,77 @@ def update_obstacles(obstacles, dt):
     for obs in updated:
         obs["pose_start"] = obs["pose_start"] + obs["velocity"] * dt
         obs["pose_end"] = obs["pose_end"] + obs["velocity"] * dt
+        if "n_moves" in obs:
+            obs["n_moves"] += 1  # obstacle time = n_moves * dt (post-step time (k+1)*dt at step k)
     return updated
+
+
+# ---------------------------------------------------------------------
+# env mode spawn: obstacle hidden until its spawn time
+# ---------------------------------------------------------------------
+# A hidden obstacle is treated exactly like a padded slot (zero row, mask 0, same slot index) by
+# compute_all_pair_terms, compute_barrier_metrics, compute_critical_pair_features and the sim QP.
+SPAWN_INIT = {"visible": False, "n_moves": 0, "spawn_status": "pending", "spawn_n": -1, "spawn_dist": float("nan"),
+              "spawn_candidate": -1}
+SPAWN_KEYS = ("spawn_time_s", "spawn_candidates") + tuple(SPAWN_INIT)
+
+
+def obstacle_visible(obs) -> bool:
+    return bool(obs.get("visible", True))
+
+
+def has_spawn(obstacles) -> bool:
+    return any("spawn_time_s" in obs for obs in obstacles)
+
+
+def link_obstacle_surface_dist(model, data, q_full, active_links, obs) -> float:
+    """Minimum surface distance between the obstacle capsule and the active robot links at q_full."""
+    pin.forwardKinematics(model, data, q_full)
+    pin.updateFramePlacements(model, data)
+    best = float("inf")
+    for link in active_links:
+        c_a, c_b, _, _ = closest_points_between_segments(
+            data.oMf[link["start_frame_id"]].translation, data.oMf[link["end_frame_id"]].translation,
+            obs["pose_start"], obs["pose_end"],
+        )
+        best = min(best, float(np.linalg.norm(c_a - c_b)) - link["radius"] - obs["radius"])
+    return best
+
+
+def spawn_update(obstacles, model, data, q_full, active_links, dt, min_dist, defer_max_s=1.0):
+    """Reveal pending obstacles whose time n_moves*dt has reached spawn_time_s (in place, after update_obstacles).
+
+    Candidates are tried in order: the obstacle's own pose, then its spawn_candidates (t = 0 pose + v*t). The first
+    whose surface distance to every link at the current robot state is >= min_dist replaces the obstacle's pose /
+    radius / velocity and becomes visible. If none passes, the spawn is deferred by one step; after defer_max_s
+    it is skipped (never visible). Returns the indices revealed this step."""
+    revealed = []
+    for idx, obs in enumerate(obstacles):
+        if obs.get("spawn_status") != "pending":
+            continue
+        t_obs = obs["n_moves"] * dt
+        if t_obs < obs["spawn_time_s"] - 1e-9:
+            continue
+        cands = [{"pose_start": obs["pose_start"], "pose_end": obs["pose_end"], "radius": obs["radius"],
+                  "velocity": obs["velocity"]}]
+        cands += [{"pose_start": c["pose_start"] + c["velocity"] * t_obs, "pose_end": c["pose_end"] + c["velocity"] * t_obs,
+                   "radius": c["radius"], "velocity": c["velocity"]} for c in obs.get("spawn_candidates", ())]
+        best = -float("inf")
+        for ci, c in enumerate(cands):
+            dist = link_obstacle_surface_dist(model, data, q_full, active_links, c)
+            best = max(best, dist)
+            if dist >= min_dist:
+                obs.update(pose_start=np.array(c["pose_start"], dtype=float), pose_end=np.array(c["pose_end"], dtype=float),
+                           radius=float(c["radius"]), velocity=np.array(c["velocity"], dtype=float),
+                           visible=True, spawn_status="spawned", spawn_n=int(obs["n_moves"]), spawn_dist=dist,
+                           spawn_candidate=ci)
+                revealed.append(idx)
+                break
+        else:
+            obs["spawn_dist"] = best
+            if t_obs - obs["spawn_time_s"] >= defer_max_s - 1e-9:
+                obs["spawn_status"] = "skipped"
+    return revealed
 
 
 def compute_barrier_metrics(
@@ -205,6 +292,8 @@ def compute_barrier_metrics(
     min_h = float("inf")
     min_psi = float("inf")
     min_dist = float("inf")
+    argmin = {"min_h": float("inf"), "link": "", "obs": "", "link_vn": float("nan"), "obs_vn": float("nan"),
+              "obs_speed": float("nan")}
 
     for link_info in active_links:
         start_frame_id = link_info["start_frame_id"]
@@ -231,6 +320,8 @@ def compute_barrier_metrics(
         )
 
         for obs_idx, obs_item in enumerate(obstacles):
+            if not obstacle_visible(obs_item):
+                continue
             obs_capsule = CapsuleKinematics(
                 p0=obs_item["pose_start"],
                 p1=obs_item["pose_end"],
@@ -246,6 +337,8 @@ def compute_barrier_metrics(
                 d_margin=d_margin,
             )
 
+            if pair.h < argmin["min_h"]:
+                argmin = _argmin_info(pair, link_info["name"], obs_idx, obs_item["velocity"])
             min_h = min(min_h, pair.h)
             min_dist = min(min_dist, pair.dist_surfaces)
 
@@ -312,6 +405,8 @@ def compute_barrier_metrics(
             dq=dq_full,
         )
 
+        if pair.h < argmin["min_h"]:
+            argmin = _argmin_info(pair, link1, f"self:{link2}", np.zeros(3))
         min_h = min(min_h, pair.h)
         min_dist = min(min_dist, pair.dist_surfaces)
 
@@ -324,6 +419,24 @@ def compute_barrier_metrics(
         "min_h": min_h,
         "min_psi": min_psi,
         "min_dist": min_dist,
+        # argmin pair of min_h (logging only)
+        "min_h_link": argmin["link"],
+        "min_h_obs": argmin["obs"],
+        "min_h_link_vn": argmin["link_vn"],
+        "min_h_obs_vn": argmin["obs_vn"],
+        "min_h_obs_speed": argmin["obs_speed"],
+    }
+
+
+def _argmin_info(pair, link_name, obs, obs_velocity):
+    """Normal velocities of the closest points, n from the obstacle (b) to the link (a):
+    link_vn > 0: link moves away; obs_vn > 0: obstacle moves towards the link."""
+    r = float(np.linalg.norm(pair.p_rel))
+    n = pair.p_rel / r if r > 1e-12 else np.zeros(3)
+    return {
+        "min_h": float(pair.h), "link": link_name, "obs": obs,
+        "link_vn": float(np.dot(pair.v_a, n)), "obs_vn": float(np.dot(pair.v_b, n)),
+        "obs_speed": float(np.linalg.norm(obs_velocity)),
     }
 
 
@@ -389,7 +502,7 @@ def compute_all_pair_terms(
         )
 
         for obs_idx in range(MAX_OBSTACLES):
-            if obs_idx < len(obstacles):
+            if obs_idx < len(obstacles) and obstacle_visible(obstacles[obs_idx]):
                 obs_item = obstacles[obs_idx]
 
                 obs_capsule = CapsuleKinematics(
@@ -563,6 +676,8 @@ def compute_critical_pair_features(
         )
 
         for obs_idx, obs_item in enumerate(obstacles):
+            if not obstacle_visible(obs_item):
+                continue
             obs_capsule = CapsuleKinematics(
                 p0=obs_item["pose_start"],
                 p1=obs_item["pose_end"],
@@ -874,6 +989,9 @@ def rollout_episode(
 ):
     q_full = np.array(q_full_init, dtype=float).copy()
     dq_full = np.array(dq_full_init, dtype=float).copy()
+    if has_spawn(obstacles_init):
+        raise NotImplementedError("rollout_episode does not support spawned obstacles (spawn_time_s > 0); "
+                                  "use compare_rollout_policies or run_pd_only_scenarios.")
     obstacles = clone_obstacles(obstacles_init)
 
     if target_init is None:

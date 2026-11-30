@@ -40,6 +40,8 @@ from fr3_hocbf.sim.rollout import (
     clone_obstacles,
     update_obstacles,
     compute_barrier_metrics,
+    has_spawn,
+    spawn_update,
 )
 from fr3_hocbf.sim.nominal_controller import nominal_controller_js_standalone
 
@@ -58,6 +60,9 @@ def rollout_pd_only(
     max_steps_override: int | None,
     move_obstacles: bool,
     h_fail_tol: float,
+    spawn_min_dist: float = 0.10,
+    spawn_defer_max_s: float = 1.0,
+    log_obstacles: bool = False,
 ) -> dict:
     model = context["model"]
     data = model.createData()
@@ -92,6 +97,11 @@ def rollout_pd_only(
     ddq_nom_norm_max = 0.0
     steps_done = 0
 
+    spawn = has_spawn(obstacles)
+    if spawn and not move_obstacles:
+        raise ValueError(f"{scenario_path}: spawned obstacles need --move-obstacles (the obstacle clock).")
+    spawn_step = -1
+
     t0 = time.time()
 
     for k in range(max_steps):
@@ -100,6 +110,9 @@ def rollout_pd_only(
         dq_arm = dq_full[:NUM_ARM_JOINTS].copy()
 
         next_obstacles = update_obstacles(obstacles, dt) if move_obstacles else clone_obstacles(obstacles)
+        if spawn and spawn_update(next_obstacles, model, data, q_full, active_links, dt, spawn_min_dist,
+                                  spawn_defer_max_s):
+            spawn_step = k
 
         ddq_nominal, target_next = nominal_controller_js_standalone(
             model=model,
@@ -185,7 +198,7 @@ def rollout_pd_only(
 
     task_completion_time_s = float(steps_done * dt) if task_success else float("nan")
 
-    return {
+    out = {
         "scenario_path": scenario_path,
         "scenario": Path(scenario_path).stem,
         "status": status,
@@ -214,6 +227,16 @@ def rollout_pd_only(
         "h_fail_tol": float(h_fail_tol),
         "d_margin": float(d_margin),
     }
+    if log_obstacles:
+        sp = next((ob for ob in obstacles if "spawn_time_s" in ob), None)
+        out.update({
+            "env_mode": (scenario.get("env") or {}).get("mode", "default"),
+            "n_obstacles": len(scenario["obstacles"]),
+            "spawn_step": spawn_step,
+            "spawn_status": sp["spawn_status"] if sp is not None else "",
+            "spawn_candidate": int(sp["spawn_candidate"]) if sp is not None else -1,
+        })
+    return out
 
 
 def main() -> None:
@@ -223,6 +246,9 @@ def main() -> None:
     parser.add_argument("--max-steps", type=int, default=None, help="Optional debug cap; default uses each scenario duration.")
     parser.add_argument("--limit-scenarios", type=int, default=None)
     parser.add_argument("--move-obstacles", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--spawn-min-dist", type=float, default=0.10)
+    parser.add_argument("--spawn-defer-max-s", type=float, default=1.0)
+    parser.add_argument("--log-obstacles", action="store_true", help="Logging only: env_mode / spawn columns.")
     parser.add_argument("--h-fail-tol", type=float, default=0.0, help="Safety fail if min_h < -tol.")
     parser.add_argument("--out-prefix", type=str, default="pd_only_all_scenarios")
     args = parser.parse_args()
@@ -251,6 +277,9 @@ def main() -> None:
             max_steps_override=args.max_steps,
             move_obstacles=bool(args.move_obstacles),
             h_fail_tol=float(args.h_fail_tol),
+            spawn_min_dist=float(args.spawn_min_dist),
+            spawn_defer_max_s=float(args.spawn_defer_max_s),
+            log_obstacles=bool(args.log_obstacles),
         )
         summaries.append(summary)
         print(

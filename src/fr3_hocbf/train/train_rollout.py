@@ -151,6 +151,9 @@ def topk_positive_violation_sq_loss(violation: torch.Tensor, frac: float) -> tor
 # obstacle helpers in torch
 # ---------------------------------------------------------------------
 def obstacles_numpy_to_torch(obstacles_np: list[dict], dtype=torch.double, device="cpu") -> list[dict]:
+    if any(float(obs.get("spawn_time_s", 0.0)) > 0.0 for obs in obstacles_np):
+        raise NotImplementedError("spawned obstacles (spawn_time_s > 0, env mode spawn) are not supported "
+                                  "by the training / differentiable path yet")
     out = []
     for obs in obstacles_np:
         out.append(
