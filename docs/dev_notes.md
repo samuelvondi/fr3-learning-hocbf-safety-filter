@@ -49,7 +49,7 @@ Training results are extremely sensitive: changing the start state by 10⁻¹² 
 - `profile_segment.py [--fast-kinematics]`: where the time of a training segment goes; run it on another machine to compare per-core speed.
 - `defs.py`: cut/show top-level definitions of a Python file by name (used to move code between modules without hand edits).
 
-`baseline/` was recorded before the 2026-11-16 restructure, `refactor_baseline/` after it. Both stay valid as long as behaviour is unchanged. `verify.sh` defaults `PP_TRAIN` to `train_rollout --policy per_pair --fast-kinematics`.
+`baseline/` was recorded before the 2026-11-16 restructure, `refactor_baseline/` after it. Both stay valid as long as behaviour is unchanged. Exception: `refactor_baseline/scen` (seeded generation) was re-recorded on 2026-11-30 after the generator distance fix; the previous files are in `refactor_baseline/scen_pre_distfix/`, and `verify.sh quick` checks that `generate_candidate_scenarios_legacy` (the unfixed generator, kept for the old pools) still reproduces them. `verify.sh` defaults `PP_TRAIN` to `train_rollout --policy per_pair --fast-kinematics`.
 
 ## 5. Known small issues (not fixed)
 

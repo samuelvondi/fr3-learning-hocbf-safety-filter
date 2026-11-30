@@ -27,40 +27,46 @@ Scenarios are in `config/env_smoke/<preset>/`, 60 per preset, seed 20260520.
   - summary columns `env_mode`, `n_obstacles`, the argmin pair at the overall min h (`min_h_step/link/obs`, link and obstacle normal velocity, obstacle speed) and `spawn_*`;
   - a per-step obstacle CSV.
 
-## Default unchanged
+## Default unchanged by the env modes
 
-- 60 default YAMLs (seed 20260520) and the seed-123 set of `verify.sh` are byte-identical to HEAD. Default writes no new keys.
+- Before the generator fix below: 60 default YAMLs (seed 20260520) and the seed-123 set of `verify.sh` are byte-identical to HEAD. Default writes no new keys.
 - 3 benchmark scenarios × 2 modes (best config, published model) are bit-identical to `runs460/brake05_ns20` in all columns except timing, with and without `--log-obstacles`.
 - `verify.sh eval`: PASSED, same as HEAD.
 - `verify.sh quick`: same result as HEAD. Everything passes except `tables_values.csv`, and that fails at HEAD too: the baseline predates the 8 outcome columns of 2026-11-17, and all shared columns are identical.
 
-## Bug found in the generator (pre-existing, default not fixed)
+## Bug found in the generator (pre-existing, fixed 2026-11-30)
 
 - **The generator's distance check is wrong.** `get_closest_points_between_segments` in `generate_candidate_scenarios.py` does not return the closest points.
   - Against brute force it is off by more than 1 mm for 18 % of random segment pairs, by up to 0.45 m.
   - For a point segment the parameter is not clamped, so it can report too small a distance.
   - It drives the initial-collision, relevance and goal checks.
-- **Effect:** default candidate scenario_0033 starts with obstacle 1 inside `link2_base` (h = −0.013). Recover stops with a QP fail at step 0. NN + FB is in violation from step 0.
+- **Effect (before the fix):** default candidate scenario_0033 starts with obstacle 1 inside `link2_base` (h = −0.013). Recover stops with a QP fail at step 0. NN + FB is in violation from step 0.
   - That is 1 of 60 default candidates.
   - The 460 benchmark is not affected: none starts in collision and no goal lies inside an obstacle (checked with the exact distance).
 - **The new modes use the exact sim distance** (`sim.geometry.closest_points_between_segments`, which matches brute force), as does `check_env.py`. A first round of smoke runs used the faulty check; all new-mode presets were regenerated and rerun.
-- **Default keeps the faulty function** so that its YAMLs stay byte-identical. Fixing it changes the default candidate pool. Open decision.
+- **Fixed in default as well (2026-11-30, separate commit):** `get_closest_points_between_segments` now delegates to the exact sim function. This intentionally changes default generation.
+  - With seed 20260520, 59 of the first 60 default YAMLs differ, because the random stream shifts after the first changed decision. The env-mode YAMLs are unchanged.
+  - Over 300 default scenarios: start in collision 1 → 0 (old: −3.9 cm). The smallest start distance is now 4.5 cm, the margin the generator intends. The number of obstacles and the goal clearance are unchanged in distribution.
+  - Existing pools on disk (benchmark, fullpool candidates) are not regenerated.
+  - **The old generator is kept** as `fr3_hocbf.dataset.generate_candidate_scenarios_legacy` (the file of commit a9f3771, with a header describing the bug). It reproduces the 1500 fullpool candidates and the old seeded YAMLs byte for byte. `config/generated_scenarios` (the 1000-scenario pool behind the 460 benchmark) predates even that file and is not reproduced by it. `verify.sh quick` checks the legacy output against `refactor_baseline/scen_pre_distfix/`.
+  - The `verify.sh quick` generation baseline (`refactor_baseline/scen`, 4 of 5 files changed) was re-recorded; the old files are kept in `refactor_baseline/scen_pre_distfix/`.
+  - The default smoke preset was rerun with the fixed generator (table below).
 
 ## Results (recover, % of 20 runs)
 
 | Preset | PD-fail % of candidates | Safe succ | Viol | QP fail | Timeout | Bugs found / fixed |
 |---|---|---|---|---|---|---|
-| default | 53 | 90 | 0 | 5 | 5 | generator distance (the QP fail is the colliding start 0033) / not fixed in default |
+| default | 45 | 90 | 0 | 5 | 5 | generator distance / fixed (before the fix: the QP fail was the colliding start 0033) |
 | bounds_size | 47 | 90 | 0 | 0 | 10 | – |
 | bounds_dist | 95 | 75 | 0 | 10 | 15 | – |
 | bounds_qty | 48 | 100 | 0 | 0 | 0 | – |
 | moving | 97 | 80 | 5 | 15 | 0 | generator distance / fixed (env modes) |
 | spawn | 50 | 100 | 0 | 0 | 0 | false positive in the spawn-step check (fixed in the script) |
 
-- **All runs:** no exceptions, the outcomes sum to 100 %, and the metrics are finite. The only exception is the step-0 QP stop of 0033, which has no steps.
+- **All runs:** no exceptions, the outcomes sum to 100 %, and the metrics are finite. (Before the fix, the step-0 QP stop of 0033 had no steps and non-finite metrics.)
 - **Timeouts are all deadlocks** (no progress over the last 30 s). In none is an obstacle at the goal: the smallest obstacle–goal clearance in a timeout is 0.10 m.
 - **default:** 90 / 0 / 5 / 5 % against the 460 reference of 92.0 / 0.0 / 3.0 / 5.0 %, within the noise.
-- **Plain NN + FB cross-check (same flags):** violations default 25 %, bounds_size 5 %, bounds_dist 35 %, bounds_qty 25 %, moving 35 %, spawn 15 %. They are small (|min h| ≤ 4·10⁻³, apart from the colliding start 0033), as on the benchmark.
+- **Plain NN + FB cross-check (same flags):** violations default 20 %, bounds_size 5 %, bounds_dist 35 %, bounds_qty 25 %, moving 35 %, spawn 15 %. They are small (|min h| ≤ 4·10⁻³), as on the benchmark.
 
 ### bounds
 - **Static checks (radii, lengths, n ≤ 5, collisions, goal clearance, workspace box):** 0 issues in all three presets.
@@ -102,4 +108,3 @@ Scenarios are in `config/env_smoke/<preset>/`, 60 per preset, seed 20260520.
 ## Not done
 - No full 460-style run and no NN training.
 - `MAX_OBSTACLES` is not raised.
-- The default generator's distance function is not fixed.

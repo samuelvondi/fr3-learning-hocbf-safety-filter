@@ -9,6 +9,7 @@ import shutil
 import argparse
 
 from fr3_hocbf import REPO_ROOT
+from fr3_hocbf.sim.geometry import closest_points_between_segments
 
 # --- Configuration ---
 N_OBSTACLE_VARIATIONS = 1000
@@ -102,36 +103,14 @@ def get_closest_point_on_segment(p1, p2, o):
     t_clamped = np.clip(t, 0.0, 1.0)
     return p1 + t_clamped * link_vec
 def get_closest_points_between_segments(p1, p2, q1, q2):
-    """
-    Calculates the closest points between two line segments (p1, p2) and (q1, q2).
-    This is a robust implementation that correctly handles all edge cases.
-    """
-    u = p2 - p1
-    v = q2 - q1
-    w = p1 - q1
-    a, b, c, d, e = np.dot(u,u), np.dot(u,v), np.dot(v,v), np.dot(u,w), np.dot(v,w)
-    D = a*c - b*b
-    s, t = 0.0, 0.0
-    
-    if D < 1e-7:
-        s = np.clip(-d/a, 0, 1) if a > 1e-7 else 0
-        t = (b*s + e)/c if c > 1e-7 else 0
-    else:
-        s = np.clip((b*e - c*d)/D, 0, 1)
-        t = np.clip((a*e - b*d)/D, 0, 1)
+    """Closest points between the segments (p1, p2) and (q1, q2), exact (sim geometry).
 
-        dist_s0 = np.sum(((q1 + t*v) - p1)**2)
-        dist_s1 = np.sum(((q1 + t*v) - p2)**2)
-        dist_t0 = np.sum(((p1 + s*u) - q1)**2)
-        dist_t1 = np.sum(((p1 + s*u) - q2)**2)
-
-        if s == 0 and dist_s0 > dist_t0 or s == 1 and dist_s1 > dist_t0:
-             t = np.clip(-e/c, 0, 1) if c > 1e-7 else 0
-        if t == 0 and dist_t0 > dist_s0 or t == 1 and dist_t1 > dist_s0:
-             s = np.clip(-d/a, 0, 1) if a > 1e-7 else 0
-
-    c1 = p1 + s * u
-    c2 = q1 + t * v
+    Until 2026-11-30 this was a separate implementation that was not exact: off by more than 1 mm for ~18 % of
+    random segment pairs (up to 0.45 m), and the parameter was not clamped for point segments. It let obstacles
+    through that start inside a link, and made the relevance and goal checks inaccurate. The old generator is kept
+    unchanged in generate_candidate_scenarios_legacy.py to regenerate the old pools."""
+    c1, c2, _, _ = closest_points_between_segments(np.asarray(p1, dtype=float), np.asarray(p2, dtype=float),
+                                                   np.asarray(q1, dtype=float), np.asarray(q2, dtype=float))
     return c1, c2
 
 def check_capsule_capsule_collision(p1_A, p2_A, r_A, p1_B, p2_B, r_B):
@@ -186,17 +165,14 @@ def _unit(v):
 
 
 def _seg_dist(p1, p2, q1, q2):
-    """Exact segment-segment distance (sim geometry). get_closest_points_between_segments above is not exact
-    (wrong for ~18 % of random segment pairs, unclamped for point segments); the default path keeps it so that
-    default YAMLs stay byte-identical, the env modes use this one."""
-    from fr3_hocbf.sim.geometry import closest_points_between_segments
+    """Exact segment-segment distance."""
     c1, c2, _, _ = closest_points_between_segments(np.asarray(p1, float), np.asarray(p2, float),
                                                    np.asarray(q1, float), np.asarray(q2, float))
     return float(np.linalg.norm(c1 - c2))
 
 
 def _capsules_collide(p1_A, p2_A, r_A, p1_B, p2_B, r_B):
-    """check_capsule_capsule_collision with the exact distance (same margin: dist^2 < (r_A + r_B)^2 + 0.02)."""
+    """Same rule as check_capsule_capsule_collision (dist^2 < (r_A + r_B)^2 + 0.02)."""
     return _seg_dist(p1_A, p2_A, p1_B, p2_B) ** 2 < (r_A + r_B) ** 2 + 0.02
 
 
@@ -347,7 +323,7 @@ def generate_env_mode(args, prm, full_output_dir, initial_endpoint_positions, in
             if r is None:
                 ok = False; break
             p1, p2, radius = r
-            if _capsules_collide(goal_pos, goal_pos, 0.02, p1, p2, radius):  # default goal check (exact distance)
+            if _capsules_collide(goal_pos, goal_pos, 0.02, p1, p2, radius):  # default goal check
                 ok = False; break
             obstacles.append(_obstacle_yaml(j, p1, p2, radius))
         for _ in range(n_moving if ok else 0):
