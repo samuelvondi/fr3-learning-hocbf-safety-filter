@@ -472,6 +472,7 @@ def rollout_one_policy(
                   "spawn_status": "", "spawn_candidate": -1}
     revealed: list[int] = []
     argmin_rec: dict = {}
+    n_gain_steps = n_override_steps = n_recover_steps = 0  # --const-gains logging
 
     t_rollout_start = time.time()
 
@@ -550,20 +551,24 @@ def rollout_one_policy(
                 fallback_count += 1
                 fallback_reason = "G1_raised" if p1 > initial_gamma else "G2_sup_raised"
         elif mode in ("nn", "nn_g12_fallback", "nn_g12_fallback_hold", "nn_g12_fallback_recover"):
-            if nn_pack is None:
-                raise RuntimeError("NN modes require --model")
-            nn_model, feat_mean, feat_std = nn_pack
-            p1, p2 = predict_p12_nn_current(
-                model=nn_model,
-                feat_mean=feat_mean,
-                feat_std=feat_std,
-                q_arm=q_arm,
-                dq_arm=dq_arm,
-                ddq_nominal_arm=ddq_nominal,
-                joint_limits=joint_limits,
-                h_all=h_feat_all,
-                Lf_h_all=Lf_h_feat_all,
-            )
+            if args.const_gains is not None:
+                # --const-gains: constant "NN" output, network skipped (fallback/recover/brake unchanged).
+                p1, p2 = float(args.const_gains[0]), float(args.const_gains[1])
+            else:
+                if nn_pack is None:
+                    raise RuntimeError("NN modes require --model")
+                nn_model, feat_mean, feat_std = nn_pack
+                p1, p2 = predict_p12_nn_current(
+                    model=nn_model,
+                    feat_mean=feat_mean,
+                    feat_std=feat_std,
+                    q_arm=q_arm,
+                    dq_arm=dq_arm,
+                    ddq_nominal_arm=ddq_nominal,
+                    joint_limits=joint_limits,
+                    h_all=h_feat_all,
+                    Lf_h_all=Lf_h_feat_all,
+                )
             p1_nn = float(p1)
             p2_nn = float(p2)
 
@@ -708,6 +713,12 @@ def rollout_one_policy(
             if recover_rows:
                 p2_qp = np.full(NUM_PAIR_ROWS, float(p2))
                 p2_qp[rec] = max(float(p2), float(args.recover_beta))
+        if args.const_gains is not None and mode in ("nn", "nn_g12_fallback", "nn_g12_fallback_hold",
+                                                     "nn_g12_fallback_recover"):
+            n_gain_steps += 1
+            n_override_steps += int(float(p1) != float(args.const_gains[0]) or np.ndim(p2) != 0
+                                    or float(p2) != float(args.const_gains[1]))
+            n_recover_steps += int(recover_rows > 0) if mode == "nn_g12_fallback_recover" else 0
 
         od_step = None
         if mode == "od_hocbf" and not args.od_freeze_omega:
@@ -1110,6 +1121,15 @@ def rollout_one_policy(
         "initial_beta": initial_beta,
         "d_margin": d_margin,
     }
+    if args.const_gains is not None and n_gain_steps:
+        summary.update({
+            "const_gamma": float(args.const_gains[0]),
+            "const_beta": float(args.const_gains[1]),
+            # steps where the applied gamma/beta differ from the constant (the fallback overrides it)
+            "gain_override_rate": float(n_override_steps / n_gain_steps),
+            # steps with at least one recover row (beta_j = recover_beta on rows with psi_j < 0)
+            "recover_step_rate": float(n_recover_steps / n_gain_steps),
+        })
     if args.log_obstacles:
         env = scenario.get("env") or {}
         if spawn:
@@ -1144,6 +1164,9 @@ def main():
     parser.add_argument("--p2-fixed", type=float, default=3.0)
 
     parser.add_argument("--model", type=str, default=None, help="NN checkpoint for modes nn and nn_g12_fallback")
+    parser.add_argument("--const-gains", type=float, nargs=2, default=None, metavar=("GAMMA", "BETA"),
+                        help="Modes nn, nn_g12_fallback(_hold/_recover): skip the network and use these constant gains "
+                             "as its output (fallback, recover, brake and damping unchanged). --model is then not needed.")
     parser.add_argument("--stats", type=str, default=None, help="Feature stats .npz for NN modes. Optional if checkpoint contains feat_mean/feat_std")
     parser.add_argument("--hidden-dim", type=int, default=256)
     parser.add_argument("--p1-floor", type=float, default=1e-3)
@@ -1292,7 +1315,11 @@ def main():
             raise ValueError(f"Unknown mode {m}. Valid: {sorted(valid_modes)}")
 
     nn_pack = None
-    if any(m in modes for m in ("nn", "nn_g12_fallback", "nn_g12_fallback_hold", "nn_g12_fallback_recover")):
+    if args.const_gains is not None and any(m in modes for m in ("nn_pp_beta", "nn_pp_beta_fallback")):
+        raise ValueError("--const-gains applies to the shared-gain NN modes only, not to nn_pp_beta(_fallback)")
+    if args.const_gains is not None:
+        print(f"constant gains instead of the NN: gamma = {args.const_gains[0]}, beta = {args.const_gains[1]}")
+    elif any(m in modes for m in ("nn", "nn_g12_fallback", "nn_g12_fallback_hold", "nn_g12_fallback_recover")):
         if args.model is None:
             raise ValueError("NN modes require --model")
         nn_pack = load_nn_policy(

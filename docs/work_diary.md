@@ -2,7 +2,14 @@
 
 High-level log of what was done. Results and findings are in the topic documents:
 `per_pair_beta_findings.md` (experiments and analyses), `fallback_findings.md` (runtime fallback), `od_hocbf_findings.md` (optimal-decay controller), `dev_notes.md` (environment, tooling, verification),
-`paper_alignment.md` (the 2026-10 alignment of the code with the paper), `joint_limit_findings.md` (joint-box infeasibility), `remaining_failures_findings.md` (QP fails and timeouts left after brake), `training_stability_findings.md` (why the training does not converge), `qpfail_physical_findings.md` (are the remaining QP fails physically unavoidable), `env_modes_findings.md` (environment modes bounds / moving / spawn).
+`paper_alignment.md` (the 2026-10 alignment of the code with the paper), `joint_limit_findings.md` (joint-box infeasibility), `remaining_failures_findings.md` (QP fails and timeouts left after brake), `training_stability_findings.md` (why the training does not converge), `qpfail_physical_findings.md` (are the remaining QP fails physically unavoidable), `env_modes_findings.md` (environment modes bounds / moving / spawn), `const_gain_grid_findings.md` (best constant gains per environment mode).
+
+## 2026-11-30 — Constant-gain baseline per environment mode
+
+- Added `--const-gains G B` to the shared-gain NN modes of `compare_rollout_policies` (constant instead of the NN output; fallback, recover, brake and damping unchanged; with the flag, the override and recover step shares are logged). It reproduces the const checkpoint; defaults unchanged (`verify.sh`).
+- Added the mean task completion time over the safe successes to the outcome table of `make_final_metric_tables` (at Samuel's request, so performance is not judged only by the binary outcome).
+- Ran a 5 × 5 γ/β grid with the best controller stack on 100 PD-failed scenarios in each of default, moving, bounds_dist and bounds_size, then compared the per-mode bests, the global best, 12.3/2.2 and the published NN on a held-out set (new seed) with paired tests.
+- Findings in `const_gain_grid_findings.md`.
 
 ## 2026-11-30 — Environment modes (bounds / moving / spawn), smoke tests
 

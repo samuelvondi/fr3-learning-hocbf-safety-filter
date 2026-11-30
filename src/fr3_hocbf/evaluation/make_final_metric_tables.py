@@ -413,13 +413,24 @@ def build_tables(
 
         outcome_counts = {k: int((sdf["outcome"] == k).sum()) for k in OUTCOMES}
         assert sum(outcome_counts.values()) == n
-        outcome_rows.append([short] + [count_pct(outcome_counts[k], n) for k in OUTCOMES])
-
         completion_col = "task_completion_time_s" if "task_completion_time_s" in sdf.columns else None
         if completion_col is None and "success_time_s" in sdf.columns:
             completion_col = "success_time_s"
         if completion_col is None and "sim_time_s" in sdf.columns:
             completion_col = "sim_time_s"
+        # Mean task completion time over the safe successes (performance beyond the binary outcome).
+        safe_times = (
+            pd.to_numeric(sdf.loc[sdf["outcome"] == "safe_success", completion_col], errors="coerce").dropna()
+            if completion_col is not None
+            else pd.Series(dtype=float)
+        )
+        safe_time_mean = float(safe_times.mean()) if len(safe_times) else float("nan")
+        safe_time_std = float(safe_times.std(ddof=1)) if len(safe_times) > 1 else float("nan")
+        outcome_rows.append(
+            [short]
+            + [count_pct(outcome_counts[k], n) for k in OUTCOMES]
+            + [f"{safe_time_mean:.2f} ± {safe_time_std:.2f}" if len(safe_times) > 1 else "--"]
+        )
         completion_success = (
             med_q1_q3(sdf.loc[sdf["success_bool"], completion_col], decimals=2)
             if completion_col is not None
@@ -588,6 +599,8 @@ def build_tables(
             "mean_p2_all_steps": float(safe_numeric(stp_all, "p2").mean()),
             **{f"outcome_{k}_count": outcome_counts[k] for k in OUTCOMES},
             **{f"outcome_{k}_rate_pct": 100.0 * outcome_counts[k] / n for k in OUTCOMES},
+            "outcome_safe_success_mean_time_s": safe_time_mean,
+            "outcome_safe_success_std_time_s": safe_time_std,
         })
 
     rows = {
@@ -650,10 +663,11 @@ def render_tables(
             f"Violation\nmin h < -{safety_tol:g}, any end",
             "QP failure\n(no violation before stop)",
             "Timeout\n(no goal, no violation, no QP failure)",
+            "Task time [s]\nmean ± sd, safe successes",
         ],
         rows["outcome"],
         font_size=10.2,
-        col_widths=[0.16, 0.21, 0.21, 0.21, 0.21],
+        col_widths=[0.14, 0.18, 0.17, 0.17, 0.17, 0.17],
     )
 
     draw_table(

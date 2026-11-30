@@ -114,14 +114,14 @@ Scenarios are in `config/env_smoke/<preset>/`, 60 per preset, seed 20260520.
 - **Spawn:** only runs where the obstacle spawned are counted (99 of 100).
 - **Noise:** with 100 runs the 95 % interval of a share around 90 % is roughly ±6 points.
 
-| Mode | Runs | Safe success (95 % CI) | Violation | QP fail | Timeout | Runs with fallback | Fallback steps | Mean intervention | Median task time (s) |
+| Mode | Runs | Safe success (95 % CI) | Violation | QP fail | Timeout | Runs with fallback | Fallback steps | Mean intervention | Mean task time, safe successes (s) |
 |---|---|---|---|---|---|---|---|---|---|
-| default | 100 | 93 % (86–97) | 0 % | 3 % | 4 % | 31 % | 4.2 % | 18.5 | 8.4 |
+| default | 100 | 93 % (86–97) | 0 % | 3 % | 4 % | 31 % | 4.2 % | 18.5 | 8.5 |
 | bounds_size | 100 | 88 % (80–93) | 0 % | 6 % | 6 % | 34 % | 3.5 % | 28.7 | 8.5 |
-| bounds_dist | 100 | 82 % (73–88) | 1 % | 8 % | 9 % | 60 % | 5.6 % | 49.3 | 8.6 |
-| bounds_qty | 100 | 97 % (92–99) | 0 % | 2 % | 1 % | 32 % | 3.3 % | 9.8 | 8.3 |
-| moving | 100 | 74 % (65–82) | 15 % | 11 % | 0 % | 51 % | 2.4 % | 31.8 | 8.1 |
-| spawn | 99 | 97 % (91–99) | 0 % | 1 % | 2 % | 29 % | 1.2 % | 10.0 | 8.4 |
+| bounds_dist | 100 | 82 % (73–88) | 1 % | 8 % | 9 % | 60 % | 5.6 % | 49.3 | 10.0 |
+| bounds_qty | 100 | 97 % (92–99) | 0 % | 2 % | 1 % | 32 % | 3.3 % | 9.8 | 8.4 |
+| moving | 100 | 74 % (65–82) | 15 % | 11 % | 0 % | 51 % | 2.4 % | 31.8 | 8.4 |
+| spawn | 99 | 97 % (91–99) | 0 % | 1 % | 2 % | 29 % | 1.2 % | 10.0 | 8.7 |
 | 460 benchmark (reference) | 460 | 92.6 % | 0 % | 2.8 % | 4.6 % | – | – | – | – |
 
 - **default reproduces the benchmark** (93 vs. 92.6 %), so the fixed generator and the new pipeline give comparable numbers.
