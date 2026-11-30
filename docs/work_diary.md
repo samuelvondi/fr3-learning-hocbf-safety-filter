@@ -2,7 +2,13 @@
 
 High-level log of what was done. Results and findings are in the topic documents:
 `per_pair_beta_findings.md` (experiments and analyses), `fallback_findings.md` (runtime fallback), `od_hocbf_findings.md` (optimal-decay controller), `dev_notes.md` (environment, tooling, verification),
-`paper_alignment.md` (the 2026-10 alignment of the code with the paper), `joint_limit_findings.md` (joint-box infeasibility), `remaining_failures_findings.md` (QP fails and timeouts left after brake), `training_stability_findings.md` (why the training does not converge), `qpfail_physical_findings.md` (are the remaining QP fails physically unavoidable), `env_modes_findings.md` (environment modes bounds / moving / spawn), `const_gain_grid_findings.md` (best constant gains per environment mode).
+`paper_alignment.md` (the 2026-10 alignment of the code with the paper), `joint_limit_findings.md` (joint-box infeasibility), `remaining_failures_findings.md` (QP fails and timeouts left after brake), `training_stability_findings.md` (why the training does not converge), `qpfail_physical_findings.md` (are the remaining QP fails physically unavoidable), `env_modes_findings.md` (environment modes bounds / moving / spawn), `const_gain_grid_findings.md` (best constant gains per environment mode), `dt_sweep_findings.md` (time-step dependence of the γ plateau).
+
+## 2026-11-30 — dt sweep of the constant gains
+
+- Added the opt-in flags `--nominal-target-tau` (nominal target smoothing as a time constant instead of per step; also in `run_pd_only_scenarios`) and `--brake-horizon-s` (brake horizon in seconds), so runs at different dt are comparable. Defaults unchanged (bit-identical on 3 scenarios, `verify.sh` as HEAD).
+- 1D model of the barrier row (`data/dt_sweep/sim1d_sweep.py`) and FR3 runs at dt 0.02 / 0.01 (default, γ = 40 / 80 / 160) and dt 0.02 / 0.01 / 0.005 (moving, 40/1 and 12.3/2.2).
+- Findings in `dt_sweep_findings.md`.
 
 ## 2026-11-30 — Constant-gain baseline per environment mode
 

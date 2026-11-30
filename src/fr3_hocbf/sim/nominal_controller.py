@@ -18,6 +18,7 @@ def nominal_controller_js_standalone(
     target_ee_pos_cartesian,
     target,
     ns_damping: float = 0.0,
+    alpha: float | None = None,
 ):
     """
     Plain-Python version of the JS PD nominal controller from pd_nominal_controller.py.
@@ -30,6 +31,8 @@ def nominal_controller_js_standalone(
         target                   : previous smoothed target, shape (3,)
         ns_damping               : experimental; if > 0, adds -ns_damping * (I - J+ J) dq
                                    (velocity damping in the null space of the position task)
+        alpha                    : target smoothing factor per step; None = 0.01 (default, per step,
+                                   so the smoothing time constant depends on dt)
 
     Returns:
         ddq_nominal_arm          : nominal 7D joint acceleration
@@ -39,7 +42,7 @@ def nominal_controller_js_standalone(
     # match the ROS implementation exactly
     Kp_cart = 500.0
     Kd_cart = 50.0
-    alpha = 0.01
+    alpha = 0.01 if alpha is None else float(alpha)
     lambda_damp = 0.01
     Kp_joint_limit = 200.0
     activation_threshold = 0.9

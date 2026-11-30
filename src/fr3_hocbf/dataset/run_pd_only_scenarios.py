@@ -63,6 +63,7 @@ def rollout_pd_only(
     spawn_min_dist: float = 0.10,
     spawn_defer_max_s: float = 1.0,
     log_obstacles: bool = False,
+    nominal_target_tau: float | None = None,
 ) -> dict:
     model = context["model"]
     data = model.createData()
@@ -122,6 +123,7 @@ def rollout_pd_only(
             dq_arm_curr=dq_arm,
             target_ee_pos_cartesian=goal,
             target=target_prev,
+            alpha=None if nominal_target_tau is None else float(1.0 - np.exp(-dt / float(nominal_target_tau))),
         )
         ddq_nominal = np.asarray(ddq_nominal, dtype=float).reshape(NUM_ARM_JOINTS)
 
@@ -249,6 +251,8 @@ def main() -> None:
     parser.add_argument("--spawn-min-dist", type=float, default=0.10)
     parser.add_argument("--spawn-defer-max-s", type=float, default=1.0)
     parser.add_argument("--log-obstacles", action="store_true", help="Logging only: env_mode / spawn columns.")
+    parser.add_argument("--nominal-target-tau", type=float, default=None,
+                        help="Target smoothing time constant (s): alpha = 1 - exp(-dt/tau). Default alpha = 0.01 per step.")
     parser.add_argument("--h-fail-tol", type=float, default=0.0, help="Safety fail if min_h < -tol.")
     parser.add_argument("--out-prefix", type=str, default="pd_only_all_scenarios")
     args = parser.parse_args()
@@ -280,6 +284,7 @@ def main() -> None:
             spawn_min_dist=float(args.spawn_min_dist),
             spawn_defer_max_s=float(args.spawn_defer_max_s),
             log_obstacles=bool(args.log_obstacles),
+            nominal_target_tau=args.nominal_target_tau,
         )
         summaries.append(summary)
         print(

@@ -335,7 +335,8 @@ _POS_HI = slice(NUM_PAIR_ROWS + 5 * NUM_ARM_JOINTS, NUM_PAIR_ROWS + 6 * NUM_ARM_
 _BRAKE_N = np.arange(0, 101, dtype=float)[:, None]  # braking horizon in steps (peak is reached after < 20)
 
 
-def brake_ddq_bounds(q_arm, dq_arm, limits: dict, dt: float, margin: float) -> tuple[np.ndarray, np.ndarray]:
+def brake_ddq_bounds(q_arm, dq_arm, limits: dict, dt: float, margin: float, horizon_n=None, peak: list | None = None
+                     ) -> tuple[np.ndarray, np.ndarray]:
     """Per-joint bounds on u such that, after this step, full braking at a = (1 - margin)*|ddq_lim| with the
     rollout's update (q += dq dt + u dt^2/2, dq += u dt) keeps q inside [q_min, q_max] at every later step.
 
@@ -344,16 +345,19 @@ def brake_ddq_bounds(q_arm, dq_arm, limits: dict, dt: float, margin: float) -> t
     """
     q = np.asarray(q_arm, dtype=float).reshape(1, NUM_ARM_JOINTS)
     dq = np.asarray(dq_arm, dtype=float).reshape(1, NUM_ARM_JOINTS)
-    n = _BRAKE_N
+    n = _BRAKE_N if horizon_n is None else horizon_n  # horizon_n: --brake-horizon-s (steps 0..ceil(H/dt))
     a_up = (1.0 - margin) * np.abs(limits["ddq_min_arm"])  # deceleration while moving towards q_max
     a_dn = (1.0 - margin) * np.abs(limits["ddq_max_arm"])
     den = dt ** 2 * (n + 0.5)
-    hi = np.min((limits["q_max_arm"] - q - dt * dq * (1.0 + n) + 0.5 * a_up * dt ** 2 * n ** 2) / den, axis=0)
-    lo = np.max((limits["q_min_arm"] - q - dt * dq * (1.0 + n) - 0.5 * a_dn * dt ** 2 * n ** 2) / den, axis=0)
-    return lo, hi
+    hi_n = (limits["q_max_arm"] - q - dt * dq * (1.0 + n) + 0.5 * a_up * dt ** 2 * n ** 2) / den
+    lo_n = (limits["q_min_arm"] - q - dt * dq * (1.0 + n) - 0.5 * a_dn * dt ** 2 * n ** 2) / den
+    if peak is not None:  # logging: steps to the binding braking step (must lie inside the horizon)
+        peak.append(int(max(np.max(np.argmin(hi_n, axis=0)), np.max(np.argmax(lo_n, axis=0)))))
+    return np.max(lo_n, axis=0), np.min(hi_n, axis=0)
 
 
-def apply_brake_rows(b_full: np.ndarray, q_arm, dq_arm, limits: dict, dt: float, margin: float):
+def apply_brake_rows(b_full: np.ndarray, q_arm, dq_arm, limits: dict, dt: float, margin: float, horizon_n=None,
+                     peak: list | None = None):
     """Tighten the position rows of b_full in place with brake_ddq_bounds.
 
     Where no braking-viable u exists inside the old box, the brake bound is clipped to the old box
@@ -363,7 +367,7 @@ def apply_brake_rows(b_full: np.ndarray, q_arm, dq_arm, limits: dict, dt: float,
     b = b_full[NUM_PAIR_ROWS:].reshape(6, NUM_ARM_JOINTS)
     old_lo = b[[0, 2, 4]].max(axis=0)
     old_hi = (-b[[1, 3, 5]]).min(axis=0)
-    lo, hi = brake_ddq_bounds(q_arm, dq_arm, limits, dt, margin)
+    lo, hi = brake_ddq_bounds(q_arm, dq_arm, limits, dt, margin, horizon_n, peak)
     clip = (hi < old_lo) | (lo > old_hi)
     hi = np.maximum(hi, old_lo)
     lo = np.minimum(lo, old_hi)
@@ -473,6 +477,11 @@ def rollout_one_policy(
     revealed: list[int] = []
     argmin_rec: dict = {}
     n_gain_steps = n_override_steps = n_recover_steps = 0  # --const-gains logging
+    # dt-independent options (opt-in): nominal target smoothing time constant, brake horizon in seconds
+    nom_alpha = None if args.nominal_target_tau is None else float(1.0 - np.exp(-dt / float(args.nominal_target_tau)))
+    brake_n = (None if args.brake_horizon_s is None
+               else np.arange(0, int(np.ceil(float(args.brake_horizon_s) / dt - 1e-9)) + 1, dtype=float)[:, None])
+    brake_peaks: list | None = [] if brake_n is not None else None
 
     t_rollout_start = time.time()
 
@@ -508,6 +517,7 @@ def rollout_one_policy(
             target_ee_pos_cartesian=goal,
             target=target_prev,
             ns_damping=float(args.nominal_ns_damping),
+            alpha=nom_alpha,
         )
 
         h_feat_all = all_pair_terms["h_all"].copy()
@@ -789,7 +799,8 @@ def rollout_one_policy(
                 q_max_arm=joint_limits["q_max_arm"],
             )
             b_unbraked = b_full.copy()
-            n_tight, n_clip = apply_brake_rows(b_full, q_arm, dq_arm, joint_limits, dt, float(args.brake_margin))
+            n_tight, n_clip = apply_brake_rows(b_full, q_arm, dq_arm, joint_limits, dt, float(args.brake_margin),
+                                               brake_n, brake_peaks)
             jl_brake_steps += int(n_tight > 0)
             jl_brake_joints += n_tight
             jl_clip_steps += int(n_clip > 0)
@@ -1121,6 +1132,11 @@ def rollout_one_policy(
         "initial_beta": initial_beta,
         "d_margin": d_margin,
     }
+    if brake_n is not None:
+        summary.update({"brake_horizon_steps": int(brake_n.shape[0] - 1),
+                        "brake_peak_steps_max": int(max(brake_peaks)) if brake_peaks else -1})
+    if args.nominal_target_tau is not None:
+        summary["nominal_alpha"] = float(nom_alpha)
     if args.const_gains is not None and n_gain_steps:
         summary.update({
             "const_gamma": float(args.const_gains[0]),
@@ -1269,6 +1285,11 @@ def main():
                              "ddq_nom -= Kd * (I - J+ J) dq. 0 (default) leaves the nominal unchanged.")
     parser.add_argument("--dump-failed-qp", type=str, default=None,
                         help="Debug: directory for an .npz dump of every infeasible QP (nn_g12_fallback(_recover) only).")
+    parser.add_argument("--nominal-target-tau", type=float, default=None,
+                        help="Nominal target smoothing as a time constant tau (s): alpha = 1 - exp(-dt/tau) per step. "
+                             "Default: alpha = 0.01 per step (time constant depends on dt; 1.990 s at dt = 0.02).")
+    parser.add_argument("--brake-horizon-s", type=float, default=None,
+                        help="brake mode: braking horizon in seconds (steps 0..ceil(H/dt)). Default: 100 steps.")
     parser.add_argument("--brake-margin", type=float, default=0.05,
                         help="brake: fraction of the acceleration limit held back when computing the braking set.")
 
