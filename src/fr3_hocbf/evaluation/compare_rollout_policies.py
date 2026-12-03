@@ -475,6 +475,12 @@ def rollout_one_policy(
     spawn = has_spawn(obstacles)
     if spawn and not args.move_obstacles:
         raise ValueError(f"{scenario_path}: spawned obstacles need --move-obstacles (the obstacle clock).")
+    # Opt-in plant options: --sim-substeps N (robot ZOH on u and obstacles at dt/N; barrier metrics = min over the
+    # substeps) and --obstacle-timing measured (rows use the obstacle state at t_k instead of t_{k+1}).
+    n_sub = int(args.sim_substeps)
+    legacy_timing = args.obstacle_timing == "legacy"
+    if spawn and (n_sub > 1 or not legacy_timing):
+        raise ValueError(f"{scenario_path}: spawn scenarios support only --sim-substeps 1 --obstacle-timing legacy.")
     spawn_info = {"spawn_step": -1, "spawn_dist": float("nan"), "spawn_h": float("nan"), "spawn_psi": float("nan"),
                   "spawn_status": "", "spawn_candidate": -1}
     revealed: list[int] = []
@@ -502,13 +508,15 @@ def rollout_one_policy(
         if spawn:
             revealed = spawn_update(next_obstacles, model, data, q_full, active_links, dt,
                                     float(args.spawn_min_dist), float(args.spawn_defer_max_s))
+        # legacy: rows see the obstacles at t_{k+1} (moved first); measured: at t_k (what a sensor gives).
+        row_obstacles = next_obstacles if legacy_timing else obstacles
 
         all_pair_terms = compute_all_pair_terms(
             model=model,
             data=data,
             q_full=q_full,
             dq_full=dq_full,
-            obstacles=next_obstacles,
+            obstacles=row_obstacles,
             active_links=active_links,
             self_collision_link_pair=self_collision_link_pair,
             d_margin=d_margin,
@@ -858,7 +866,7 @@ def rollout_one_policy(
 
         if args.log_pair_rows and pair_log is not None:
             # Logging only: active pair rows (and the argmin-h pair) of this step's QP.
-            ex = compute_pair_extras(model, data, q_full, dq_full, next_obstacles, active_links, self_collision_link_pair)
+            ex = compute_pair_extras(model, data, q_full, dq_full, row_obstacles, active_links, self_collision_link_pair)
             h_r = np.asarray(all_pair_terms["h_all"], dtype=float)
             lf_r = np.asarray(all_pair_terms["Lf_h_all"], dtype=float)
             beta_r = np.broadcast_to(np.asarray(p2_qp, dtype=float), (NUM_PAIR_ROWS,))
@@ -949,9 +957,25 @@ def rollout_one_policy(
         min_h = float(metrics["min_h"])
         min_psi = float(metrics["min_psi"])
         min_dist = float(metrics["min_dist"])
+        # Episode metrics: end of step, or with --sim-substeps the min over the substeps t_k + i*dt/N, i = 1..N
+        # (robot exact under ZOH on the applied input, obstacles at constant velocity; i = N is the end of step).
+        sub_metrics, sub_h, sub_psi, sub_dist, sub_of_min = metrics, min_h, min_psi, min_dist, n_sub
+        for i in range(1, n_sub):
+            tau = dt * i / n_sub
+            q_s, dq_s = q_full.copy(), dq_full.copy()
+            q_s[:NUM_ARM_JOINTS] = q_arm + dq_arm * tau + 0.5 * ddq_safe * tau ** 2
+            dq_s[:NUM_ARM_JOINTS] = dq_arm + ddq_safe * tau
+            obs_s = update_obstacles(next_obstacles, tau - dt) if args.move_obstacles else next_obstacles
+            m_s = compute_barrier_metrics(model=model, data=data, q_full=q_s, dq_full=dq_s, obstacles=obs_s,
+                                          active_links=active_links, self_collision_link_pair=self_collision_link_pair,
+                                          d_margin=d_margin, gamma=p1)
+            sub_psi = min(sub_psi, float(m_s["min_psi"]))
+            sub_dist = min(sub_dist, float(m_s["min_dist"]))
+            if float(m_s["min_h"]) < sub_h:
+                sub_metrics, sub_h, sub_of_min = m_s, float(m_s["min_h"]), i
 
-        if args.log_obstacles and min_h < min_h_overall:
-            argmin_rec = {"min_h_step": k, **{key: metrics[key] for key in (
+        if args.log_obstacles and sub_h < min_h_overall:
+            argmin_rec = {"min_h_step": k, **{key: sub_metrics[key] for key in (
                 "min_h_link", "min_h_obs", "min_h_link_vn", "min_h_obs_vn", "min_h_obs_speed")}}
         if args.log_obstacles and obs_log is not None:
             for j, ob in enumerate(next_obstacles):
@@ -961,9 +985,9 @@ def rollout_one_policy(
                     **{f"p0_{a}": float(ob["pose_start"][i]) for i, a in enumerate("xyz")},
                     **{f"p1_{a}": float(ob["pose_end"][i]) for i, a in enumerate("xyz")},
                 })
-        min_h_overall = min(min_h_overall, min_h)
-        min_psi_overall = min(min_psi_overall, min_psi)
-        min_dist_overall = min(min_dist_overall, min_dist)
+        min_h_overall = min(min_h_overall, sub_h)
+        min_psi_overall = min(min_psi_overall, sub_psi)
+        min_dist_overall = min(min_dist_overall, sub_dist)
         if np.isfinite(hard_viol):
             hard_viol_max_overall = max(hard_viol_max_overall, hard_viol)
 
@@ -1068,6 +1092,7 @@ def rollout_one_policy(
                 **({"backup_used": bool(backup_now), "backup_policy": binfo["policy"] if backup_now else "",
                     "backup_pred_min_h": float(binfo["pred_min_h"]) if backup_now else float("nan")}
                    if use_backup else {}),
+                **({"min_h_substep": sub_h, "substep_of_min": int(sub_of_min)} if n_sub > 1 else {}),
             }
         )
 
@@ -1176,6 +1201,8 @@ def rollout_one_policy(
         "initial_beta": initial_beta,
         "d_margin": d_margin,
     }
+    if n_sub > 1 or not legacy_timing:
+        summary.update({"sim_substeps": n_sub, "obstacle_timing": args.obstacle_timing})
     if brake_n is not None:
         summary.update({"brake_horizon_steps": int(brake_n.shape[0] - 1),
                         "brake_peak_steps_max": int(max(brake_peaks)) if brake_peaks else -1})
@@ -1344,6 +1371,12 @@ def main():
     parser.add_argument("--max-steps", type=int, default=None, help="Debug cap. Default uses scenario max_sim_duration_s")
     parser.add_argument("--limit-scenarios", type=int, default=None)
     parser.add_argument("--move-obstacles", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--sim-substeps", type=int, default=1,
+                        help="Plant substeps per controller step (ZOH on u). Barrier metrics (min h, min dist, "
+                             "violation) are the min over the substeps. Default 1 = check at the end of each step.")
+    parser.add_argument("--obstacle-timing", choices=("legacy", "measured"), default="legacy",
+                        help="legacy: obstacles are moved before the rows are built (rows see t_{k+1}). "
+                             "measured: rows use the obstacle state at t_k, then robot and obstacles move to t_{k+1}.")
     parser.add_argument("--log-obstacles", action="store_true",
                         help="Logging only: env/argmin/spawn summary columns and a per-step obstacle CSV "
                              "(<out-prefix>_obstacles.csv).")
@@ -1372,6 +1405,8 @@ def main():
                         help="Maximum p2/beta used by Davide online and G12 fallback.")
 
     args = parser.parse_args()
+    if args.sim_substeps < 1:
+        raise ValueError("--sim-substeps must be >= 1")
 
     # The fallback caps live in gain_policies; set them on that module.
     gain_policies.GAMMA_MAX_LIMIT = float(args.p1_max)
