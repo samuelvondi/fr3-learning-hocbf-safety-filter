@@ -147,6 +147,11 @@ ENV_DEFAULTS = {
                    num_obstacles_range=NUM_OBSTACLES_RANGE, obstacle_dist="uniform"),
     "moving": dict(n_moving_range=[1, 2], speed_range=[0.05, 0.25], crossing_time_range=[1.0, 4.0]),
     "spawn": dict(spawn_time_range=[1.0, 4.0], spawn_moving=False, speed_range=[0.05, 0.25], spawn_candidates=20),
+    # hard: n_big big static obstacles on the path, n_moving fast moving obstacles aimed at the arm, the rest
+    # (to MAX_OBSTACLES) normal static ones. Keys = flag names (--hard-...).
+    "hard": dict(hard_n_big=2, hard_n_moving=2, hard_big_radius=[0.15, 0.25], hard_big_max_length=0.5,
+                 hard_speed_range=[0.05, 0.25], hard_aim=True, hard_aim_jitter=0.5, hard_motion="straight",
+                 hard_nominal_ns_damping=20.0),
 }
 PATH_S_RANGE = [0.2, 0.8]       # bounds/path: obstacle centre on the EE start->goal segment
 PATH_SIGMA = 0.10
@@ -158,6 +163,10 @@ ROBOT_SWEEP_S = 1.0             # robot frozen at Q_INITIAL
 ROBOT_SWEEP_CLEARANCE = 0.10
 BASE_SWEEP_S = 60.0             # whole episode (max_sim_duration_s)
 BASE_CLEARANCE = 0.05
+HARD_GOAL_CLEARANCE = 0.10      # hard: goal to obstacle surface (big static; moving over the whole episode)
+HARD_CROSSING_TIME_RANGE = [1.0, 4.0]  # hard with --no-hard-aim (as moving)
+NOMINAL_DT = 0.02               # hard: obstacle-free nominal rollout for t_EE(s)
+NOMINAL_MAX_S = 20.0
 
 
 def _unit(v):
@@ -196,14 +205,15 @@ def _shape_around(centre, max_len):
     return centre - half, centre + half
 
 
-def _sweep_ok(p1, p2, radius, v, goal_pos, initial_endpoint_positions, goal_check=True, robot_check=True):
+def _sweep_ok(p1, p2, radius, v, goal_pos, initial_endpoint_positions, goal_check=True, robot_check=True,
+              goal_sweep_s=GOAL_SWEEP_S, goal_clearance=GOAL_CLEARANCE):
     """Swept checks of a constant-velocity obstacle (p1, p2 at t = 0)."""
     base_a, base_b, base_r = BASE_CAPSULE
     for t in np.arange(0.0, BASE_SWEEP_S + 1e-9, SWEEP_DT):
         a, b = p1 + v * t, p2 + v * t
         if _seg_dist(base_a, base_b, a, b) - base_r - radius < BASE_CLEARANCE:
             return False
-        if goal_check and t <= GOAL_SWEEP_S + 1e-9 and _seg_dist(goal_pos, goal_pos, a, b) - radius < GOAL_CLEARANCE:
+        if goal_check and t <= goal_sweep_s + 1e-9 and _seg_dist(goal_pos, goal_pos, a, b) - radius < goal_clearance:
             return False
         if robot_check and t <= ROBOT_SWEEP_S + 1e-9:
             for link_def in LINKS_DEF:
@@ -286,6 +296,131 @@ def _sample_spawn(goal_pos, prm, initial_endpoint_positions, initial_ee_pos, t_s
     return None
 
 
+_NOMINAL_CTX = None
+
+
+def _nominal_ee_path(goal_pos, ns_damping):
+    """hard: obstacle-free nominal rollout from the default initial state (the controller's nominal with
+    null-space damping ns_damping, ddq clipped to the QP box |ddq| <= 40, dt 0.02, at most 20 s).
+    Returns times (s) and EE positions after each step."""
+    global _NOMINAL_CTX
+    from fr3_hocbf.sim.rollout import make_rollout_context, get_default_initial_state, ee_position, NUM_ARM_JOINTS
+    from fr3_hocbf.sim.nominal_controller import nominal_controller_js_standalone
+    from fr3_hocbf.sim.qp_data import get_joint_limits
+    if _NOMINAL_CTX is None:
+        ctx = make_rollout_context()
+        _NOMINAL_CTX = (ctx["model"], ctx["model"].createData(), ctx["ee_frame_id"], get_joint_limits())
+    m, d, ee_id, lim = _NOMINAL_CTX
+    q, dq = get_default_initial_state(m)
+    target = ee_position(m, d, ee_id, q, dq)
+    ts, ps = [0.0], [target.copy()]
+    for k in range(int(NOMINAL_MAX_S / NOMINAL_DT)):
+        qa, dqa = q[:NUM_ARM_JOINTS].copy(), dq[:NUM_ARM_JOINTS].copy()
+        u, target = nominal_controller_js_standalone(m, d, ee_id, qa, dqa, goal_pos, target, ns_damping=ns_damping)
+        u = np.clip(u, lim["ddq_min_arm"], lim["ddq_max_arm"])
+        q, dq = q.copy(), dq.copy()
+        q[:NUM_ARM_JOINTS] = qa + dqa * NOMINAL_DT + 0.5 * u * NOMINAL_DT ** 2
+        dq[:NUM_ARM_JOINTS] = dqa + u * NOMINAL_DT
+        ts.append((k + 1) * NOMINAL_DT)
+        ps.append(ee_position(m, d, ee_id, q, dq))
+        if np.linalg.norm(ps[-1] - goal_pos) < 0.02 and ts[-1] > 1.0:
+            break
+    return np.array(ts), np.array(ps)
+
+
+def _t_ee(nom, s, initial_ee_pos, goal_pos):
+    """First time the nominal EE passes fraction s of the start->goal segment (projection), and its position then."""
+    ts, ps = nom
+    u = goal_pos - initial_ee_pos
+    proj = (ps - initial_ee_pos) @ u / float(u @ u)
+    idx = np.flatnonzero(proj >= s)
+    if len(idx) == 0:
+        return None, None
+    return float(ts[idx[0]]), ps[idx[0]]
+
+
+def _sample_moving_hard(goal_pos, prm, initial_endpoint_positions, initial_ee_pos, nom):
+    """hard: straight constant-velocity crossing (direction perpendicular to the start->goal segment). With aim the
+    crossing point is the nominal EE position when it passes s, at t_c = t_EE(s) + U(-jitter, jitter); without aim
+    the crossing point is on the segment at t_c ~ U(1, 4) s (as moving). The start pose may lie outside the box."""
+    for _ in range(MAX_TRIES_PER_OBSTACLE):
+        s = random.uniform(*MOVING_S_RANGE)
+        if prm["hard_aim"]:
+            t_ee, centre = _t_ee(nom, s, initial_ee_pos, goal_pos)
+            if t_ee is None:
+                continue
+            t_c = max(0.0, t_ee + random.uniform(-prm["hard_aim_jitter"], prm["hard_aim_jitter"]))
+        else:
+            t_ee, _ = _t_ee(nom, s, initial_ee_pos, goal_pos)
+            centre = initial_ee_pos + s * (goal_pos - initial_ee_pos)
+            t_c = random.uniform(*HARD_CROSSING_TIME_RANGE)
+        v = _sample_crossing_velocity(goal_pos, initial_ee_pos, prm["hard_speed_range"])
+        c1, c2 = _shape_around(centre, MAX_CAPSULE_LENGTH)
+        radius = round(random.uniform(RADIUS_RANGE[0], RADIUS_RANGE[1]), 4)
+        if not _in_box(c1, c2):
+            continue
+        p1, p2 = c1 - v * t_c, c2 - v * t_c
+        if _collides_initial_robot(p1, p2, radius, initial_endpoint_positions):
+            continue
+        if _sweep_ok(p1, p2, radius, v, goal_pos, initial_endpoint_positions,
+                     goal_sweep_s=BASE_SWEEP_S, goal_clearance=HARD_GOAL_CLEARANCE):
+            info = {"kind": "moving", "s": s, "t_ee": t_ee if t_ee is not None else float("nan"), "t_c": t_c,
+                    "speed": float(np.linalg.norm(v)), "radius": radius}
+            return p1, p2, radius, v, info
+    return None
+
+
+def _sample_big_hard(goal_pos, prm, initial_endpoint_positions, initial_ee_pos):
+    """hard: big static obstacle on the path (path dist), goal surface clearance >= HARD_GOAL_CLEARANCE."""
+    sprm = {"radius_range": prm["hard_big_radius"], "max_capsule_length": prm["hard_big_max_length"],
+            "obstacle_dist": "path"}
+    for _ in range(MAX_TRIES_PER_OBSTACLE):
+        r = _sample_static(goal_pos, sprm, initial_endpoint_positions, initial_ee_pos)
+        if r is None:
+            return None
+        p1, p2, radius = r
+        if _seg_dist(goal_pos, goal_pos, p1, p2) - radius >= HARD_GOAL_CLEARANCE:
+            return p1, p2, radius
+    return None
+
+
+def _generate_hard_obstacles(goal_pos, prm, initial_endpoint_positions, initial_ee_pos):
+    """hard: big static (on path), fast moving (aimed), normal static (uniform, default rules), in this order.
+    Returns (obstacles, env_extra) or None."""
+    nom = _nominal_ee_path(goal_pos, float(prm["hard_nominal_ns_damping"]))
+    obstacles, info = [], []
+    for _ in range(prm["hard_n_big"]):
+        r = _sample_big_hard(goal_pos, prm, initial_endpoint_positions, initial_ee_pos)
+        if r is None:
+            return None
+        obstacles.append(_obstacle_yaml(len(obstacles), *r))
+        info.append({"kind": "big_static", "radius": r[2]})
+    for _ in range(prm["hard_n_moving"]):
+        r = _sample_moving_hard(goal_pos, prm, initial_endpoint_positions, initial_ee_pos, nom)
+        if r is None:
+            return None
+        obstacles.append(_obstacle_yaml(len(obstacles), *r[:4]))
+        info.append(r[4])
+    for _ in range(MAX_OBSTACLES - prm["hard_n_big"] - prm["hard_n_moving"]):
+        r = _sample_static(goal_pos, ENV_DEFAULTS["bounds"], initial_endpoint_positions, initial_ee_pos)
+        if r is None or _capsules_collide(goal_pos, goal_pos, 0.02, *r):  # default goal check
+            return None
+        obstacles.append(_obstacle_yaml(len(obstacles), *r))
+        info.append({"kind": "static", "radius": r[2]})
+    ts, ps = nom
+    s_grid = np.round(np.arange(0.0, 1.0001, 0.05), 2)
+    t_grid = [_t_ee(nom, s, initial_ee_pos, goal_pos)[0] for s in s_grid]
+    extra = {
+        "obstacles": [{"obstacle": j, **{k: (round(float(x), 4) if not isinstance(x, str) else x) for k, x in d.items()}}
+                      for j, d in enumerate(info)],
+        "nominal": {"t_end_s": round(float(ts[-1]), 4),
+                    "final_dist": round(float(np.linalg.norm(ps[-1] - goal_pos)), 4),
+                    "s": [float(x) for x in s_grid],
+                    "t_ee_s": [None if t is None else round(t, 4) for t in t_grid]},
+    }
+    return obstacles, extra
+
+
 def _obstacle_yaml(j, p1, p2, radius, v=None, spawn_time_s=None):
     d = {
         'name': f"obstacle_{j}",
@@ -311,13 +446,19 @@ def generate_env_mode(args, prm, full_output_dir, initial_endpoint_positions, in
         # same EE-start / goal separation check as the default generator
         if check_capsule_capsule_collision(initial_ee_pos, initial_ee_pos, 0.03, goal_pos, goal_pos, 0.1):
             continue
-        n_obs = random.randint(nr[0], nr[1])
+        hard_extra = None
+        if mode == "hard":
+            r = _generate_hard_obstacles(goal_pos, prm, initial_endpoint_positions, initial_ee_pos)
+            if r is None:
+                continue
+            hard_obstacles, hard_extra = r
+        n_obs = random.randint(nr[0], nr[1]) if mode != "hard" else 0
         n_moving = random.randint(*prm["n_moving_range"]) if mode == "moving" else 0
         n_moving = min(n_moving, n_obs)
         n_static = n_obs - n_moving
         if mode == "spawn":
             n_static = min(n_obs, MAX_OBSTACLES - 1)
-        obstacles, extra, ok = [], [], True
+        obstacles, extra, ok = ([], [], True) if mode != "hard" else (hard_obstacles, [], True)
         for j in range(n_static):
             r = _sample_static(goal_pos, static_prm, initial_endpoint_positions, initial_ee_pos)
             if r is None:
@@ -362,6 +503,8 @@ def generate_env_mode(args, prm, full_output_dir, initial_endpoint_positions, in
                           (static_prm if mode == "bounds" else prm).items()}}
         if extra:
             env["moving"] = extra
+        if hard_extra is not None:
+            env.update(hard_extra)
         scenario_data = {
             'hocbf_controller': {
                 'ros__parameters': {
@@ -393,8 +536,17 @@ def _env_params(args, parser):
         val = getattr(args, key)
         if val not in (None, False) and args.env_mode != mode:
             parser.error(f"--{key.replace('_', '-')} needs --env-mode {mode}")
+    hard_keys = [k for k in ENV_DEFAULTS["hard"]]
+    for key in hard_keys:
+        if getattr(args, key) is not None and args.env_mode != "hard":
+            parser.error(f"--{key.replace('_', '-')} needs --env-mode hard")
     if args.env_mode == "default":
         return None
+    if args.env_mode == "hard":
+        prm = {k: (getattr(args, k) if getattr(args, k) is not None else v) for k, v in ENV_DEFAULTS["hard"].items()}
+        if prm["hard_n_big"] < 0 or prm["hard_n_moving"] < 0 or prm["hard_n_big"] + prm["hard_n_moving"] > MAX_OBSTACLES:
+            parser.error(f"--hard-n-big + --hard-n-moving must lie in [0, {MAX_OBSTACLES}]")
+        return prm
     prm = dict(ENV_DEFAULTS[args.env_mode])
     for key in prm:
         val = getattr(args, key, None)
@@ -435,7 +587,7 @@ def main():
         action="store_true",
         help="Allow deleting an existing output directory before generation.",
     )
-    parser.add_argument("--env-mode", choices=["default", "bounds", "moving", "spawn"], default="default",
+    parser.add_argument("--env-mode", choices=["default", "bounds", "moving", "spawn", "hard"], default="default",
                         help="Environment mode. default: unchanged generator (byte-identical YAMLs). The other modes "
                              "write a top-level env: block.")
     parser.add_argument("--radius-range", type=float, nargs=2, default=None, help="bounds: obstacle radius range (m).")
@@ -448,6 +600,18 @@ def main():
     parser.add_argument("--spawn-moving", action="store_true", help="spawn: the spawned obstacle moves (off by default).")
     parser.add_argument("--spawn-candidates", type=int, default=None,
                         help="spawn: number of random candidates (static rules) tried in order at spawn time (default 20).")
+    parser.add_argument("--hard-n-big", type=int, default=None, help="hard: number of big static obstacles on the path (2).")
+    parser.add_argument("--hard-n-moving", type=int, default=None, help="hard: number of fast moving obstacles (2).")
+    parser.add_argument("--hard-big-radius", type=float, nargs=2, default=None, help="hard: big static radius range (0.15 0.25).")
+    parser.add_argument("--hard-big-max-length", type=float, default=None, help="hard: big static max capsule length (0.5).")
+    parser.add_argument("--hard-speed-range", type=float, nargs=2, default=None, help="hard: moving speed range (m/s).")
+    parser.add_argument("--hard-aim", action=argparse.BooleanOptionalAction, default=None,
+                        help="hard: aim the moving obstacles at the nominal EE (t_c = t_EE(s) + U(-j, j)); default on.")
+    parser.add_argument("--hard-aim-jitter", type=float, default=None, help="hard: aim jitter j (s), default 0.5.")
+    parser.add_argument("--hard-motion", choices=["straight"], default=None,
+                        help="hard: motion profile of the moving obstacles (straight = one constant-velocity pass).")
+    parser.add_argument("--hard-nominal-ns-damping", type=float, default=None,
+                        help="hard: null-space damping of the obstacle-free nominal rollout for t_EE(s) (20, as the controller).")
     args = parser.parse_args()
     env_prm = _env_params(args, parser)
     _load_robot()
