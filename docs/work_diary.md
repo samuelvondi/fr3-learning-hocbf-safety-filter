@@ -9,6 +9,7 @@ High-level log of what was done. Results and findings are in the topic documents
 - Added two opt-in plant flags to `compare_rollout_policies.py`: `--sim-substeps N` (robot under ZOH on u and obstacles evaluated at dt/N between two QPs; min h / min distance / violation = min over the substeps; step log `min_h_substep`, `substep_of_min`) and `--obstacle-timing {legacy,measured}` (measured: rows use the obstacle state at t_k, removing the v_o·dt offset). Defaults bit-identical.
 - Checks: bit-identity vs. `runs460/brake05_ns20`, `verify.sh quick`/`eval`, static N = 1 vs. 10, the 1D follow model, and the 23 FR3 follow-violation runs (γ = 12.3, β sweep) under both timings (`data/hard_env/p0/`).
 - Added generator mode `--env-mode hard` (big static on the path, fast moving obstacles aimed at the arm via an obstacle-free nominal rollout, one normal static; `--hard-*` flags) and extended `data/env_smoke/check_env.py` (hard checks, 3D plot with nominal EE path and time marks). Existing modes byte-identical.
+- Calibration sweep of the hard mode (speed 0.05–1 m/s, ablations big static / aim off, timing-only check) with 40/1 + stack; QP fails attributed at the failing QP (`data/hard_env/run_cell.sh`, `analyze_cells.py`).
 - Findings in `hard_env_findings.md`.
 
 ## 2026-11-30 — Remaining failures with 40/1 and a braking backup

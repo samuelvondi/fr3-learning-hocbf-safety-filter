@@ -32,3 +32,25 @@ Goal (meeting 2026-12-01): one hard env mode (big static + fast moving + normal 
 - YAML `env:` block: params, per obstacle kind / s / t_EE / t_c / speed / radius, nominal t_EE(s) on s = 0, 0.05, …, 1 and nominal end time.
 - `--hard-motion` has only `straight` so far; `shuttle` (cycloidal back and forth, needs a time-varying obstacle model in the rollout) only if Part 2 shows `straight` is not hard enough.
 - Checks: default, bounds (size/dist), moving and spawn YAMLs byte-identical to `config/env_eval/*` (first 15 of seed 20260520); `check_env.py static` unchanged on the 6 existing presets (0 issues each); 10 hard scenarios at 0.36–0.44 m/s: 0 issues (kinds, radii, lengths, box at t_c, robot at Q_INITIAL, goal clearances, swept base/robot/goal, speed, |t_c − t_EE| ≤ 0.5), plot `data/hard_env/p1/smoke_s04_scenarios.png`. Generation ~0.8 s per scenario (nominal rollout).
+
+## Part 2: calibration sweep
+
+- Per cell 300 candidates (seed 20260520), PD-only, first 50 PD-failed, 40/1 + stack with `--sim-substeps 10 --obstacle-timing measured` (`data/hard_env/run_cell.sh`, table by `data/hard_env/analyze_cells.py`, data in `data/hard_env/p2/`). Speed per cell ±10 %. 50 runs ⇒ ±14 points.
+
+| Cell | speed (m/s) | big static | aim | PD-fail % | Safe succ | Viol | QP fail | Timeout | Obstacle-driven viol | Deadlock timeouts | Mean intervention ‖u − u_nom‖ |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| S0 | 0.05–0.25 | on | on | 100 | 74 | 0 | 8 | 18 | 0 | 16 | 124 |
+| **S1** | **0.4** | on | on | 100 | **62** | 0 | 30 | 8 | 0 | 6 | 87 |
+| S2 | 0.6 | on | on | 100 | 42 | 0 | 52 | 6 | 0 | 6 | 77 |
+| S3 | 0.8 | on | on | 100 | 42 | 0 | 52 | 6 | 0 | 6 | 62 |
+| S4 | 1.0 | on | on | 100 | 30 | 0 | 68 | 2 | 0 | 2 | 69 |
+| S1, big off | 0.4 | off (r 0.05–0.15, ≤ 0.4) | on | 100 | 70 | 0 | 28 | 2 | 0 | 2 | 84 |
+| S1, aim off | 0.4 | on | off (t_c ~ U(1, 4) s) | 99 | 48 | 0 | 46 | 6 | 0 | 2 | 79 |
+
+- No violations in any cell: with measured timing and substeps every failure is a QP fail or a timeout. Speed turns timeouts (deadlocks at big static obstacles, S0) into QP fails.
+- The QP fails are encounters with the moving obstacles, even though the obstacle nearest to the arm at the fail is mostly a big static one (the run's argmin of min h therefore blames big static). At the failing QP a moving obstacle is within 20 cm and closing in 14/15 (S1), 26/26 (S2), 26/26 (S3), 33/34 (S4) QP fails; the arm is then 1–6 cm from a big static obstacle, so moving away from the fast obstacle pushes into the static one (incompatible rows). The fail typically happens 1–2 s into the run, with the moving obstacle 10–18 cm away.
+- Avoidability (obstacle speed along n vs. the largest normal speed the link point can reach under the dq limits, at the fail state; optimistic since it ignores the acceleration needed): S1 7/15 QP fails "unavoidable" (37 % of the 19 failures), S2 11/26, S3 10/26, S4 11/34.
+- **Chosen setting: S1 = 0.4 m/s (±10 %), big static on, aim on.** Lowest speed with 40/1 safe success ≤ 70 % (62 %); 0 obstacle-driven violations; failures are moving-obstacle encounters and not mostly unavoidable (37 %). S0 (74 %) is just above the target and the difference S0–S1 is within noise; S2–S4 are below the target band.
+- Ablations at 0.4 m/s (±14 points each): big static off 70 % (+8 points vs. S1, timeouts 8 → 2 %); aim off 48 % (−14 points: random crossing times in 1–4 s hit the arm while it is still near the big static obstacles early in the run, where it has the least room). Speed is the main knob (74 → 30 % from S0 to S4); big static obstacles add timeouts and the wall the QP fails press against; the aiming does not make it harder.
+- Timing alone (S1, same 50 scenarios): legacy N = 1 66 % safe / 26 % QP fail vs. measured N = 10 62 % / 30 %; paired, 2 runs safe under legacy become QP fails under measured, no run changes the other way (the legacy rows see the obstacle one step ahead, a small prediction).
+- `--hard-motion shuttle` not needed (straight reaches the target).
