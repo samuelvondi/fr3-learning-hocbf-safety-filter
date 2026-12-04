@@ -64,3 +64,23 @@ Goal (meeting 2026-12-01): one hard env mode (big static + fast moving + normal 
   - QP fail (30 %): the arm is pressed against a big static obstacle (1–6 cm) while a moving obstacle closes at 0.2–0.5 m/s from 5–18 cm (median 9.5 cm at the run's closest approach); the QP becomes infeasible 1–3 s into the run, often after fallback chatter (e.g. scenario_0003, 0020). ‖u_nom‖ grows to 100–500 during the squeeze (the smoothed PD target keeps moving), and the filter cancels almost all of it (ratio ≈ 1).
   - Timeout (8 %): the moving obstacles pass in the first 2–3 s; the arm then stops at h ≈ 0 against a static or big static obstacle near the goal (deadlock, e.g. scenario_0001). Not caused by the moving obstacles.
 - Bug flags (50 runs): violation at step 0–1: 0; obstacle at the goal: 0 (min goal surface clearance 0.07 m, EE radius 0.03 m included); substep violations missed by the step check: 0; base contact: 8 runs, all static obstacles (big static or normal static) overlapping link0/link1 (segment z 0–0.333, radius 0.09 assumed) from t = 0. The base is not an active collision link, so the sim and the generator do not see it. Pre-existing in the normal static rules: 3/460 default scenarios (`config/generated_scenarios`), 74/460 `config/env_eval`, 36/300 hard S1 candidates (22 normal static, 18 big static). Does not change any outcome; a hard-mode-only base check would change the S1 set.
+
+## Part 4: const-gain grid (S1, N = 1, measured timing)
+
+- Sets: new seed 20261204, 440 S1 candidates (0 check_env issues), all 440 PD-failed; A = first 200, B = next 200 (disjoint from each other and from the Part 2/3 set). 25 cells γ ∈ {10, 20, 40, 80, 120} × β ∈ {0.5, 1, 2, 5, 15}, otherwise the 40/1 stack, `--sim-substeps 1` (`data/hard_env/run_p4.sh`, `analyze_p4.py`, data, tables and heatmaps in `data/hard_env/p4/`). ±7 points per cell and set.
+- Safe success A+B (%; QP fail is most of the rest, violations ≤ 4 %):
+
+| γ \ β | 0.5 | 1 | 2 | 5 | 15 |
+|---|---|---|---|---|---|
+| 10 | 43 | 50 | 60 | 59 | 47 |
+| 20 | 44 | 51 | **62** | 60 | 39 |
+| 40 | 43 | 51 | 61 | **62** | 33 |
+| 80 | 38 | 43 | 57 | 58 | 10 |
+| 120 | 4 | 5 | 4 | 4 | 1 |
+
+- β matters, γ hardly (10–40): β = 2–5 gives 59–62 % in every row up to γ = 80, β = 1 gives 50–51 %, β = 0.5 43–44 %; β = 15 loses to QP fails and the first violations (2–4 %). β ≤ 2 never violates.
+- γ = 120 collapses (96–99 % QP fail, median fail at 1.1 s, fallback on 17 % of steps vs. 2 % at γ = 40); likely γ·dt = 2.4 > 2 (the discrete first-order condition overshoots), not checked.
+- Stable between the sets: Spearman ρ = 0.96 over the 25 cells (A vs B).
+- vs. 40/1 (50.8 % on A+B): best on A (40/2, 60 %) tested on B: 62 % vs 50 %, McNemar 30 vs 6 discordant runs, p = 7e-5. Best on B (40/5, 66 %) tested on A: 57 % vs 52 %, 36 vs 25, p = 0.2. On the hard env 40/1 is about 10 points below the β = 2 cells, and that gain holds out of sample.
+- 40/1 timing only (A, N = 1): legacy 51 / 0 / 33 / 16 vs. measured 52 / 0 / 31 / 16 (safe / viol / QP fail / timeout); 0 vs 2 discordant runs, p = 0.5. With N = 1 the timing change makes no difference here.
+- 40/1 here 51 % (N = 1, 400 runs) vs. 62 % in Part 2 (N = 10, 50 runs, ±14): within the noise of the 50-run cell; not a separate check of N.

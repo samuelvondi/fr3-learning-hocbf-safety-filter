@@ -11,6 +11,7 @@ High-level log of what was done. Results and findings are in the topic documents
 - Added generator mode `--env-mode hard` (big static on the path, fast moving obstacles aimed at the arm via an obstacle-free nominal rollout, one normal static; `--hard-*` flags) and extended `data/env_smoke/check_env.py` (hard checks, 3D plot with nominal EE path and time marks). Existing modes byte-identical.
 - Calibration sweep of the hard mode (speed 0.05–1 m/s, ablations big static / aim off, timing-only check) with 40/1 + stack; QP fails attributed at the failing QP (`data/hard_env/run_cell.sh`, `analyze_cells.py`).
 - Trajectory check on S1 (`data/hard_env/plot_traj.py`): per-obstacle distance/closing speed, PD-only re-simulation, encounter shares, failure classes and bug flags (base overlap by static obstacles, pre-existing).
+- Part 4: 5×5 const-gain grid on two disjoint sets of 200 PD-failed S1 scenarios at N = 1 (`data/hard_env/run_p4.sh`, `analyze_p4.py`, `p4_progress.sh`): β = 2–5 beats 40/1 by ~10 points, stable across sets; γ = 120 collapses.
 - Findings in `hard_env_findings.md`.
 
 ## 2026-11-30 — Remaining failures with 40/1 and a braking backup
