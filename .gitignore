@@ -41,6 +41,7 @@ data/
 rollouts/
 config/generated_scenarios*/
 config/env_*/
+config/hard_env/
 config/*.zip
 *.bag
 *.db3

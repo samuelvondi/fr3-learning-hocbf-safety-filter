@@ -4,12 +4,13 @@ High-level log of what was done. Results and findings are in the topic documents
 `per_pair_beta_findings.md` (experiments and analyses), `fallback_findings.md` (runtime fallback), `od_hocbf_findings.md` (optimal-decay controller), `dev_notes.md` (environment, tooling, verification),
 `paper_alignment.md` (the 2026-10 alignment of the code with the paper), `joint_limit_findings.md` (joint-box infeasibility), `remaining_failures_findings.md` (QP fails and timeouts left after brake), `training_stability_findings.md` (why the training does not converge), `qpfail_physical_findings.md` (are the remaining QP fails physically unavoidable), `env_modes_findings.md` (environment modes bounds / moving / spawn), `const_gain_grid_findings.md` (best constant gains per environment mode), `dt_sweep_findings.md` (time-step dependence of the γ plateau), `low_beta_mechanism_findings.md` (why low β avoids the moving-obstacle violations), `remaining_failures_40_1_findings.md` (what is left with constant 40/1; braking backup), `hard_env_findings.md` (one hard environment mode and its calibration).
 
-## 2026-12-02/03 — Hard environment, Part 0: plant substeps and obstacle timing
+## 2026-12-02/04 — Hard environment, Part 0: plant substeps and obstacle timing
 
 - Added two opt-in plant flags to `compare_rollout_policies.py`: `--sim-substeps N` (robot under ZOH on u and obstacles evaluated at dt/N between two QPs; min h / min distance / violation = min over the substeps; step log `min_h_substep`, `substep_of_min`) and `--obstacle-timing {legacy,measured}` (measured: rows use the obstacle state at t_k, removing the v_o·dt offset). Defaults bit-identical.
 - Checks: bit-identity vs. `runs460/brake05_ns20`, `verify.sh quick`/`eval`, static N = 1 vs. 10, the 1D follow model, and the 23 FR3 follow-violation runs (γ = 12.3, β sweep) under both timings (`data/hard_env/p0/`).
 - Added generator mode `--env-mode hard` (big static on the path, fast moving obstacles aimed at the arm via an obstacle-free nominal rollout, one normal static; `--hard-*` flags) and extended `data/env_smoke/check_env.py` (hard checks, 3D plot with nominal EE path and time marks). Existing modes byte-identical.
 - Calibration sweep of the hard mode (speed 0.05–1 m/s, ablations big static / aim off, timing-only check) with 40/1 + stack; QP fails attributed at the failing QP (`data/hard_env/run_cell.sh`, `analyze_cells.py`).
+- Trajectory check on S1 (`data/hard_env/plot_traj.py`): per-obstacle distance/closing speed, PD-only re-simulation, encounter shares, failure classes and bug flags (base overlap by static obstacles, pre-existing).
 - Findings in `hard_env_findings.md`.
 
 ## 2026-11-30 — Remaining failures with 40/1 and a braking backup
