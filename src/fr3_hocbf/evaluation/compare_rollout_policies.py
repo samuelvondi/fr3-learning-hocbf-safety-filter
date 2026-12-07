@@ -422,7 +422,11 @@ def rollout_one_policy(
     jl_log: list[dict] | None = None,
     obs_log: list[dict] | None = None,
     pair_log: list[dict] | None = None,
+    gain_fn=None,
 ) -> tuple[dict, list[dict]]:
+    # gain_fn (opt-in, default None = unchanged): callable(k=, q_arm=, dq_arm=, ddq_nominal=, joint_limits=,
+    # all_pair_terms=, dt=) -> (gamma, beta) used as the "NN" output of the shared-gain NN modes (instead of
+    # --const-gains / --model); fallback, recover and brake act on top as for the NN. Used by train/train_es.py.
     model = context["model"]
     data = model.createData()
     ee_frame_id = context["ee_frame_id"]
@@ -448,6 +452,7 @@ def rollout_one_policy(
 
     # target smoothing starts from current EE position, matching fr3_hocbf/sim/rollout.py.
     target_prev = ee_position(model, data, ee_frame_id, q_full, dq_full)
+    initial_dist_to_goal = float(np.linalg.norm(target_prev - goal))
 
     at_goal_timer = 0.0
     success = False
@@ -575,7 +580,10 @@ def rollout_one_policy(
                 fallback_count += 1
                 fallback_reason = "G1_raised" if p1 > initial_gamma else "G2_sup_raised"
         elif mode in ("nn", "nn_g12_fallback", "nn_g12_fallback_hold", "nn_g12_fallback_recover"):
-            if args.const_gains is not None:
+            if gain_fn is not None:
+                p1, p2 = gain_fn(k=k, q_arm=q_arm, dq_arm=dq_arm, ddq_nominal=ddq_nominal, joint_limits=joint_limits,
+                                 all_pair_terms=all_pair_terms, dt=dt)
+            elif args.const_gains is not None:
                 # --const-gains: constant "NN" output, network skipped (fallback/recover/brake unchanged).
                 p1, p2 = float(args.const_gains[0]), float(args.const_gains[1])
             else:
@@ -1220,6 +1228,9 @@ def rollout_one_policy(
             # steps with at least one recover row (beta_j = recover_beta on rows with psi_j < 0)
             "recover_step_rate": float(n_recover_steps / n_gain_steps),
         })
+    if gain_fn is not None:
+        summary["initial_dist_to_goal"] = initial_dist_to_goal
+        summary["max_sim_duration_s"] = float(scenario["max_sim_duration_s"])
     if args.log_obstacles:
         env = scenario.get("env") or {}
         if spawn:
@@ -1245,7 +1256,7 @@ def rollout_one_policy(
 # ---------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------
-def main():
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument("scenarios", nargs="+", help="Scenario YAML(s), directories, globs, or txt files")
     parser.add_argument("--modes", type=str, default="original,davide_online,fixed", help="Comma-separated modes. Valid: original,fixed,davide_online,nn,nn_g12_fallback,nn_g12_fallback_hold,nn_g12_fallback_recover,nn_pp_beta,nn_pp_beta_fallback,od_hocbf")
@@ -1403,8 +1414,11 @@ def main():
                         help="Maximum p1/gamma used by Davide online and G12 fallback.")
     parser.add_argument("--p2-max", type=float, default=250.0,
                         help="Maximum p2/beta used by Davide online and G12 fallback.")
+    return parser
 
-    args = parser.parse_args()
+
+def main():
+    args = build_arg_parser().parse_args()
     if args.sim_substeps < 1:
         raise ValueError("--sim-substeps must be >= 1")
 
