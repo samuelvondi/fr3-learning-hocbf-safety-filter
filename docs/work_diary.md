@@ -2,7 +2,15 @@
 
 High-level log of what was done. Results and findings are in the topic documents:
 `per_pair_beta_findings.md` (experiments and analyses), `fallback_findings.md` (runtime fallback), `od_hocbf_findings.md` (optimal-decay controller), `dev_notes.md` (environment, tooling, verification),
-`paper_alignment.md` (the 2026-10 alignment of the code with the paper), `joint_limit_findings.md` (joint-box infeasibility), `remaining_failures_findings.md` (QP fails and timeouts left after brake), `training_stability_findings.md` (why the training does not converge), `qpfail_physical_findings.md` (are the remaining QP fails physically unavoidable), `env_modes_findings.md` (environment modes bounds / moving / spawn), `const_gain_grid_findings.md` (best constant gains per environment mode), `dt_sweep_findings.md` (time-step dependence of the γ plateau), `low_beta_mechanism_findings.md` (why low β avoids the moving-obstacle violations), `remaining_failures_40_1_findings.md` (what is left with constant 40/1; braking backup), `hard_env_findings.md` (one hard environment mode and its calibration).
+`paper_alignment.md` (the 2026-10 alignment of the code with the paper), `joint_limit_findings.md` (joint-box infeasibility), `remaining_failures_findings.md` (QP fails and timeouts left after brake), `training_stability_findings.md` (why the training does not converge), `qpfail_physical_findings.md` (are the remaining QP fails physically unavoidable), `env_modes_findings.md` (environment modes bounds / moving / spawn), `const_gain_grid_findings.md` (best constant gains per environment mode), `dt_sweep_findings.md` (time-step dependence of the γ plateau), `low_beta_mechanism_findings.md` (why low β avoids the moving-obstacle violations), `remaining_failures_40_1_findings.md` (what is left with constant 40/1; braking backup), `hard_env_findings.md` (one hard environment mode and its calibration), `es_training_findings.md` (ES gain training on the hard env).
+
+## 2026-12-07 — ES gain training on the hard env: hook, script, pilot
+
+- Added an opt-in `gain_fn` hook to `rollout_one_policy` (default unchanged) and split the CLI parser into `build_arg_parser()`; checked bit-identity of the 40/2 anchor through the hook against Part 4 on set A, and ran `verify.sh quick`.
+- New `policy/es_gain_net.py` (numpy MLP, bounded γ/β, initialised exactly at 40/2) and `train/train_es.py` (antithetic OpenAI-ES on the eval rollout, common scenarios per iteration, multiprocessing, per-iteration θ, validation on 100 runs of set A, eval mode for saved policies).
+- Generated 1000 new hard S1 training scenarios (seed 20261207, PD-filtered, disjoint from all other hard-env sets; `data/es_train/run_es.sh`).
+- 10-iteration pilot; set B untouched.
+- Findings in `es_training_findings.md`.
 
 ## 2026-12-02/04 — Hard environment, Part 0: plant substeps and obstacle timing
 
