@@ -2,7 +2,16 @@
 
 High-level log of what was done. Results and findings are in the topic documents:
 `per_pair_beta_findings.md` (experiments and analyses), `fallback_findings.md` (runtime fallback), `od_hocbf_findings.md` (optimal-decay controller), `dev_notes.md` (environment, tooling, verification),
-`paper_alignment.md` (the 2026-10 alignment of the code with the paper), `joint_limit_findings.md` (joint-box infeasibility), `remaining_failures_findings.md` (QP fails and timeouts left after brake), `training_stability_findings.md` (why the training does not converge), `qpfail_physical_findings.md` (are the remaining QP fails physically unavoidable), `env_modes_findings.md` (environment modes bounds / moving / spawn), `const_gain_grid_findings.md` (best constant gains per environment mode), `dt_sweep_findings.md` (time-step dependence of the γ plateau), `low_beta_mechanism_findings.md` (why low β avoids the moving-obstacle violations), `remaining_failures_40_1_findings.md` (what is left with constant 40/1; braking backup), `hard_env_findings.md` (one hard environment mode and its calibration), `es_training_findings.md` (ES gain training on the hard env).
+`paper_alignment.md` (the 2026-10 alignment of the code with the paper), `joint_limit_findings.md` (joint-box infeasibility), `remaining_failures_findings.md` (QP fails and timeouts left after brake), `training_stability_findings.md` (why the training does not converge), `qpfail_physical_findings.md` (are the remaining QP fails physically unavoidable), `env_modes_findings.md` (environment modes bounds / moving / spawn), `const_gain_grid_findings.md` (best constant gains per environment mode), `dt_sweep_findings.md` (time-step dependence of the γ plateau), `low_beta_mechanism_findings.md` (why low β avoids the moving-obstacle violations), `remaining_failures_40_1_findings.md` (what is left with constant 40/1; braking backup), `hard_env_findings.md` (one hard environment mode and its calibration), `es_training_findings.md` (ES gain training on the hard env), `qpfail_hard_findings.md` (why the hard env has so many QP fails).
+
+## 2026-12-07 — Hard env: why learned gains do not help, and the causes of the QP fails
+
+- Continued the ES pilot to iteration 35 and stopped it; added per-run validation CSVs, `--train-max-s` (training-only horizon cap) and `--eval-features` to `train_es.py`; pilot plots (`data/es_train/plot_pilot.py`).
+- Checked the best ES checkpoint on the held-out half of set A and against its own mean as a constant; analysed its state dependence (variance split, correlations, input ablation; `data/es_train/step2_analysis.py`).
+- Analysed the room for gains on set A from the Part 4 grid: per-scenario oracle, β preference groups vs. scenario features (`beta_groups.py`), and a hand-made β schedule through the hook (`beta_schedule.py`).
+- QP fails of 40/2 on set A (`data/qpfail_hard/`): re-ran them with dumps and pair logs, minimal conflicting row sets (`iis.py`), a brake-on-QP-fail run, an oracle escape search from the failing and earlier states extended to moving obstacles, and an input-limit counterfactual (`physical_moving.py`).
+- Read three papers on predictive CBFs and related them to the findings.
+- Findings in `es_training_findings.md` and `qpfail_hard_findings.md`. Set B still untouched.
 
 ## 2026-12-07 — ES gain training on the hard env: hook, script, pilot
 

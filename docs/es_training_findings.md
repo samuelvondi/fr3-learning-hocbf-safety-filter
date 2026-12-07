@@ -76,3 +76,37 @@ Set A, safe success / violation / QP fail / timeout (% of runs). 40/2.45 = the s
 - Other within-run correlations are weak (|ρ| ≤ 0.13: min h, min L_f h, |dq|, |u_nom|). Pooled over runs, γ is higher when min h is small (ρ −0.47), mostly a between-run effect.
 - Ablation (input group set to its mean, 20k steps): h and L_f h move γ most (mean |Δγ| 5.0 and 4.3, |Δβ| 0.55 and 0.30), q / dq / u_nom 1–2.4 (γ std 12.3, β std 0.84).
 - Data: `data/es_train/step2/` (it 15 summary, steps, features npz; 40/2.45 runs), `step2_analysis.py`.
+
+## β preference of the rescuable runs (set A, Part 4 grid; `data/es_train/beta_groups.py`)
+
+- Of the 35 runs that some constant (γ ≤ 80, 20 cells) solves but 40/2 does not: 18 are solved by only 1–4 constants (fragile), 17 by 5–12.
+- In the 17, success depends on β and hardly on γ: the same β column works at all four γ (like four repeats). Rule (fails at 40/2, ≥ 5 cells safe; β = 5 safe at ≥ 3 γ and β ≤ 1 at ≤ 1 γ, or the reverse): 8 runs need β = 5, 7 need β ≤ 1 (4 % / 3.5 % of A). For these runs β = 2 is the worst column (0–29 % safe; β = 5 47–59 %, β = 0.5 35–47 %).
+- No single constant captures it: 40/5 gains 17 runs over 40/2 and loses 22 (115 vs 120 safe); 10/0.5 gains 9, loses 41.
+- Best β per scenario at γ = 40, chosen after the fact (upper bound, inflated by noise): β ∈ {2} 60 %, {2, 5} 68.5 %, {0.5, 2} 65.5 %, {0.5, 2, 5} 73 %, all five 74.5 %.
+- Scenario layout does not separate the two groups (medians β5 vs β≤1, Mann–Whitney, 18 features, n = 8 / 7): goal distance 0.69 / 0.66 m (p 0.61), largest big obstacle 0.20 / 0.18 m (p 0.05), surface gap of big obstacles to the straight path −0.02 / −0.05 m (p 0.12), fastest moving obstacle 0.40 / 0.43 m/s (p 0.09), first crossing 2.1 / 1.4 s (p 0.28). With 18 tests p = 0.05 is chance level. The layout separates "40/2 succeeds" from the rest (shorter goal distance, big obstacles off the path), not the β needed.
+- Only when 40/2 fails differs: β5 group 7 QP fails + 1 timeout, QP fail at 1.9 s median (6/7 before 2.5 s, just before a moving obstacle crosses); β≤1 group 4 QP fails + 3 timeouts, QP fail at 4.6 s median (p 0.04, one of 18 tests: a hypothesis).
+
+## β schedule test (set A; `data/es_train/beta_schedule.py`)
+
+- Hypothesis from the groups: high β early (moving-obstacle encounter), low β later. Test: γ = 40, β = 5 for t < 3 s, then β = 1, same stack, through the hook.
+
+| set A (200), % of runs | safe success | violation | QP fail | timeout |
+|---|---|---|---|---|
+| 40/2 | 60.0 | 0.5 | 24.0 | 15.5 |
+| 40/5 | 57.5 | 1.5 | 30.5 | 10.5 |
+| 40/1 | 52.0 | 0.5 | 31.0 | 16.5 |
+| β 5 → 1 at 3 s | 56.5 | 1.0 | 31.5 | 11.0 |
+
+- Paired vs. 40/2: 14 runs safe only with the schedule, 21 only with 40/2 (p = 0.31).
+- By group: needs β5 7/8 safe (the early high β works), needs β≤1 0/7 (the late low β does not help: these runs need low β from the start), 40/2-safe runs 99/120 (21 lost), no-constant runs 0/45.
+- The switch itself causes QP fails: 12 of the 63 QP fails fall at 2.9–3.3 s, right after β drops (the state reached under β = 5 is infeasible for β = 1). Many others at 1.2–2.5 s: the cost of high β early, as for 40/5.
+- Paired successes are slower (99 runs: 9.18 vs. 8.86 s).
+
+## Summary: why variable gains are not better on the hard env
+
+- Little room: 60 % safe with 40/2; any per-scenario choice among 20 constants, after the fact, 77.5 %. 22.5 % of the runs are solved by no constant (QP fails and deadlocks of the stack, `qpfail_hard_findings.md`).
+- The room is mostly fragile: half of the rescuable runs are solved by 1–4 of 20 constants; a small β change (2 → 2.45) flips 15/200 runs (11 gained, 4 lost); the ES checkpoints flip 18/100 val runs back and forth with no trend. The gain → outcome map is noisy where it matters.
+- The systematic part is small (7.5 % of A: needs β = 5 or β ≤ 1) and not visible in the scenario layout; a phase rule fails (56.5 % vs. 60 %), and a wrong β costs about as many runs as a right one gains.
+- Learning: ES on the real stack moved the policy (γ 18–63, β 1.3–4.1) but not the outcomes. The training fitness tracks the batch (r = 0.93), so the update is mostly noise (≈ 1 informative scenario per 12). The best checkpoint equals 40/2 on held-out runs and equals its own mean constant 40/2.45; its state dependence is a time drift.
+- Speed: ~75 % of successful runs take exactly the same steps for any gains (no obstacle row binds; speed comes from the nominal controller), so a reward for speed cannot act there.
+- Root cause (from `qpfail_hard_findings.md`): the failures are conflicts between per-pair one-step HOCBF rows under the joint box, while an escape trajectory exists. γ/β scale each row but do not make the rows compatible or anticipatory, so no gain schedule can remove them. Learning would have to target the barrier itself (predictive/backup CBF, e.g. a learned predictive CBF as in Didier et al. 2023) rather than its gains.
