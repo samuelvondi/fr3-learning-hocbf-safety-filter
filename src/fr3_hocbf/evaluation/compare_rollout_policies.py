@@ -62,6 +62,8 @@ from fr3_hocbf.sim.rollout import (
     update_obstacles,
     compute_all_pair_terms,
     compute_barrier_metrics,
+    pair_geometry_terms,
+    pair_terms_key,
     has_spawn,
     spawn_update,
     compute_pair_extras,
@@ -541,6 +543,10 @@ def rollout_one_policy(
     brake_peaks: list | None = [] if brake_n is not None else None
 
     t_rollout_start = time.time()
+    # (key, terms) of the last post-state: with --obstacle-timing measured the next step's rows see exactly this
+    # state (same q, dq, obstacles), so its pair geometry is reused instead of computed twice. Reused only on a
+    # bitwise key match; otherwise (legacy timing, spawn, backup) computed as before.
+    geom_cache = None
 
     for k in range(max_steps):
         step_t0 = time.time()
@@ -556,6 +562,7 @@ def rollout_one_policy(
         # legacy: rows see the obstacles at t_{k+1} (moved first); measured: at t_k (what a sensor gives).
         row_obstacles = next_obstacles if legacy_timing else obstacles
 
+        cached = geom_cache is not None and geom_cache[0] == pair_terms_key(q_full, dq_full, row_obstacles, d_margin)
         all_pair_terms = compute_all_pair_terms(
             model=model,
             data=data,
@@ -565,6 +572,7 @@ def rollout_one_policy(
             active_links=active_links,
             self_collision_link_pair=self_collision_link_pair,
             d_margin=d_margin,
+            terms=geom_cache[1] if cached else None,
         )
 
         ddq_nominal, target_next = nominal_controller_js_standalone(
@@ -990,6 +998,9 @@ def rollout_one_policy(
         next_dq_full[:NUM_ARM_JOINTS] = next_dq_arm
 
         # Metrics on the post-state and next obstacle state.
+        post_terms = pair_geometry_terms(model, data, next_q_full, next_dq_full, next_obstacles, active_links,
+                                         self_collision_link_pair, d_margin)
+        geom_cache = (pair_terms_key(next_q_full, next_dq_full, next_obstacles, d_margin), post_terms)
         metrics = compute_barrier_metrics(
             model=model,
             data=data,
@@ -1000,6 +1011,7 @@ def rollout_one_policy(
             self_collision_link_pair=self_collision_link_pair,
             d_margin=d_margin,
             gamma=p1,
+            terms=post_terms,
         )
 
         ee_pos = ee_position(model, data, ee_frame_id, next_q_full, next_dq_full)

@@ -2,6 +2,8 @@
 
 import os
 import sys
+from types import SimpleNamespace
+
 import yaml
 import numpy as np
 import pinocchio as pin
@@ -274,6 +276,92 @@ def spawn_update(obstacles, model, data, q_full, active_links, dt, min_dist, def
     return revealed
 
 
+# ---------------------------------------------------------------------
+# per-pair geometry of one state, shared by compute_barrier_metrics and compute_all_pair_terms
+# ---------------------------------------------------------------------
+def _update_kinematics(model, data, q_full, dq_full):
+    pin.forwardKinematics(model, data, q_full, dq_full, np.zeros(model.nv))
+    pin.computeJointJacobians(model, data, q_full)
+    pin.updateFramePlacements(model, data)
+
+
+def _link_capsule(model, data, link_info) -> CapsuleKinematics:
+    return CapsuleKinematics(
+        p0=data.oMf[link_info["start_frame_id"]].translation,
+        p1=data.oMf[link_info["end_frame_id"]].translation,
+        radius=link_info["radius"],
+        J0=pin.getFrameJacobian(model, data, link_info["start_frame_id"], pin.ReferenceFrame.LOCAL_WORLD_ALIGNED)[:3, :],
+        J1=pin.getFrameJacobian(model, data, link_info["end_frame_id"], pin.ReferenceFrame.LOCAL_WORLD_ALIGNED)[:3, :],
+        name=link_info["name"],
+    )
+
+
+def _pair_entry(pair, J_lg) -> SimpleNamespace:
+    """The values of one pair that the two consumers use (new arrays, no views into the pinocchio data)."""
+    return SimpleNamespace(
+        h=pair.h,
+        dist_surfaces=pair.dist_surfaces,
+        p_rel=pair.p_rel,
+        v_a=pair.v_a,
+        v_b=pair.v_b,
+        Lf_h=Lf_h(pair.p_rel, pair.v_rel),
+        vrel_sq2=float(2.0 * np.dot(pair.v_rel, pair.v_rel)),
+        Lg=Lg_psi(J_lg, pair.p_rel, NUM_ARM_JOINTS).astype(float),
+    )
+
+
+def _pair_terms_from_data(model, data, dq_full, obstacles, active_links, self_collision_link_pair, d_margin):
+    obs_terms = []
+    for link_info in active_links:
+        robot_capsule = _link_capsule(model, data, link_info)
+        row = []
+        for obs_idx, obs_item in enumerate(obstacles):
+            if not obstacle_visible(obs_item):
+                row.append(None)
+                continue
+            obs_capsule = CapsuleKinematics(
+                p0=obs_item["pose_start"],
+                p1=obs_item["pose_end"],
+                radius=obs_item["radius"],
+                linear_velocity=obs_item["velocity"],
+                name=f"obs_{obs_idx}",
+            )
+            pair = compute_pair_geometry(robot_capsule, obs_capsule, dq=dq_full, d_margin=d_margin)
+            row.append(_pair_entry(pair, pair.J_a))
+        obs_terms.append(row)
+
+    self_terms = []
+    for link1, link2 in self_collision_link_pair:
+        link1_info = next((l for l in active_links if l["name"] == link1), None)
+        link2_info = next((l for l in active_links if l["name"] == link2), None)
+        if link1_info is None or link2_info is None:
+            self_terms.append(None)
+            continue
+        pair = compute_pair_geometry(_link_capsule(model, data, link1_info), _link_capsule(model, data, link2_info),
+                                     dq=dq_full)
+        self_terms.append(_pair_entry(pair, pair.J_rel))
+    return SimpleNamespace(obs=obs_terms, self=self_terms)
+
+
+def pair_geometry_terms(model, data, q_full, dq_full, obstacles, active_links, self_collision_link_pair, d_margin):
+    """Kinematics and per-pair values of one state: .obs[link][obstacle] (None if hidden), .self[pair] (None if a
+    link is missing). Pass it as terms= to compute_barrier_metrics / compute_all_pair_terms of the same state to
+    compute the pair geometry once (bitwise the same results)."""
+    _update_kinematics(model, data, q_full, dq_full)
+    return _pair_terms_from_data(model, data, dq_full, obstacles, active_links, self_collision_link_pair, d_margin)
+
+
+def pair_terms_key(q_full, dq_full, obstacles, d_margin) -> bytes:
+    """Bitwise key of everything pair_geometry_terms depends on (besides the fixed model and link lists)."""
+    parts = [np.asarray(q_full, dtype=float).tobytes(), np.asarray(dq_full, dtype=float).tobytes(),
+             np.float64(d_margin).tobytes()]
+    for obs in obstacles:
+        parts += [np.asarray(obs["pose_start"], dtype=float).tobytes(), np.asarray(obs["pose_end"], dtype=float).tobytes(),
+                  np.float64(obs["radius"]).tobytes(), np.asarray(obs["velocity"], dtype=float).tobytes(),
+                  b"v" if obstacle_visible(obs) else b"h"]
+    return b"|".join(parts)
+
+
 def compute_barrier_metrics(
     model,
     data,
@@ -284,10 +372,13 @@ def compute_barrier_metrics(
     self_collision_link_pair,
     d_margin,
     gamma,
+    terms=None,
 ):
-    pin.forwardKinematics(model, data, q_full, dq_full, np.zeros(model.nv))
-    pin.computeJointJacobians(model, data, q_full)
-    pin.updateFramePlacements(model, data)
+    """min h, min psi, min surface distance and the argmin pair of one state. terms: pair_geometry_terms() of the
+    same state (optional, computed here if None)."""
+    _update_kinematics(model, data, q_full, dq_full)
+    if terms is None:
+        terms = _pair_terms_from_data(model, data, dq_full, obstacles, active_links, self_collision_link_pair, d_margin)
 
     min_h = float("inf")
     min_psi = float("inf")
@@ -295,125 +386,26 @@ def compute_barrier_metrics(
     argmin = {"min_h": float("inf"), "link": "", "obs": "", "link_vn": float("nan"), "obs_vn": float("nan"),
               "obs_speed": float("nan")}
 
-    for link_info in active_links:
-        start_frame_id = link_info["start_frame_id"]
-        end_frame_id = link_info["end_frame_id"]
-        link_radius_val = link_info["radius"]
-
-        p1 = data.oMf[start_frame_id].translation
-        p2 = data.oMf[end_frame_id].translation
-
-        J_start = pin.getFrameJacobian(
-            model, data, start_frame_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
-        )[:3, :]
-        J_end = pin.getFrameJacobian(
-            model, data, end_frame_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
-        )[:3, :]
-
-        robot_capsule = CapsuleKinematics(
-            p0=p1,
-            p1=p2,
-            radius=link_radius_val,
-            J0=J_start,
-            J1=J_end,
-            name=link_info["name"],
-        )
-
+    for li, link_info in enumerate(active_links):
         for obs_idx, obs_item in enumerate(obstacles):
-            if not obstacle_visible(obs_item):
+            pair = terms.obs[li][obs_idx]
+            if pair is None:  # hidden obstacle
                 continue
-            obs_capsule = CapsuleKinematics(
-                p0=obs_item["pose_start"],
-                p1=obs_item["pose_end"],
-                radius=obs_item["radius"],
-                linear_velocity=obs_item["velocity"],
-                name=f"obs_{obs_idx}",
-            )
-
-            pair = compute_pair_geometry(
-                robot_capsule,
-                obs_capsule,
-                dq=dq_full,
-                d_margin=d_margin,
-            )
-
             if pair.h < argmin["min_h"]:
                 argmin = _argmin_info(pair, link_info["name"], obs_idx, obs_item["velocity"])
             min_h = min(min_h, pair.h)
             min_dist = min(min_dist, pair.dist_surfaces)
+            min_psi = min(min_psi, psi_func(pair.h, pair.Lf_h, gamma))
 
-            v_rel = pair.v_rel
-            Lf_h_val = Lf_h(pair.p_rel, v_rel)
-            psi_val = psi_func(pair.h, Lf_h_val, gamma)
-            min_psi = min(min_psi, psi_val)
-
-    for link1, link2 in self_collision_link_pair:
-        link1_info = next((l for l in active_links if l["name"] == link1), None)
-        link2_info = next((l for l in active_links if l["name"] == link2), None)
-
-        if link1_info is None or link2_info is None:
+    for si, (link1, link2) in enumerate(self_collision_link_pair):
+        pair = terms.self[si]
+        if pair is None:
             continue
-
-        start_frame_id_1 = link1_info["start_frame_id"]
-        end_frame_id_1 = link1_info["end_frame_id"]
-        link_radius_val_1 = link1_info["radius"]
-
-        start_frame_id_2 = link2_info["start_frame_id"]
-        end_frame_id_2 = link2_info["end_frame_id"]
-        link_radius_val_2 = link2_info["radius"]
-
-        p1_1 = data.oMf[start_frame_id_1].translation
-        p2_1 = data.oMf[end_frame_id_1].translation
-        p1_2 = data.oMf[start_frame_id_2].translation
-        p2_2 = data.oMf[end_frame_id_2].translation
-
-        J1_start = pin.getFrameJacobian(
-            model, data, start_frame_id_1, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
-        )[:3, :]
-        J1_end = pin.getFrameJacobian(
-            model, data, end_frame_id_1, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
-        )[:3, :]
-
-        J2_start = pin.getFrameJacobian(
-            model, data, start_frame_id_2, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
-        )[:3, :]
-        J2_end = pin.getFrameJacobian(
-            model, data, end_frame_id_2, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
-        )[:3, :]
-
-        link1_capsule = CapsuleKinematics(
-            p0=p1_1,
-            p1=p2_1,
-            radius=link_radius_val_1,
-            J0=J1_start,
-            J1=J1_end,
-            name=link1,
-        )
-
-        link2_capsule = CapsuleKinematics(
-            p0=p1_2,
-            p1=p2_2,
-            radius=link_radius_val_2,
-            J0=J2_start,
-            J1=J2_end,
-            name=link2,
-        )
-
-        pair = compute_pair_geometry(
-            link1_capsule,
-            link2_capsule,
-            dq=dq_full,
-        )
-
         if pair.h < argmin["min_h"]:
             argmin = _argmin_info(pair, link1, f"self:{link2}", np.zeros(3))
         min_h = min(min_h, pair.h)
         min_dist = min(min_dist, pair.dist_surfaces)
-
-        v_rel = pair.v_rel
-        Lf_h_val = Lf_h(pair.p_rel, v_rel)
-        psi_val = psi_func(pair.h, Lf_h_val, gamma)
-        min_psi = min(min_psi, psi_val)
+        min_psi = min(min_psi, psi_func(pair.h, pair.Lf_h, gamma))
 
     return {
         "min_h": min_h,
@@ -486,6 +478,7 @@ def compute_all_pair_terms(
     active_links,
     self_collision_link_pair,
     d_margin,
+    terms=None,
 ):
     """
     Build all pairwise HOCBF row terms in a fixed deterministic order.
@@ -500,10 +493,13 @@ def compute_all_pair_terms(
     For real rows, mask follows Davide's activation logic:
       - robot-obstacle active iff h < 0.07
       - self-collision active iff h < 0.03
+
+    terms: pair_geometry_terms() of the same state (optional, computed here if None). The kinematics are updated
+    either way, so the pinocchio data is left as before.
     """
-    pin.forwardKinematics(model, data, q_full, dq_full, np.zeros(model.nv))
-    pin.computeJointJacobians(model, data, q_full)
-    pin.updateFramePlacements(model, data)
+    _update_kinematics(model, data, q_full, dq_full)
+    if terms is None:
+        terms = _pair_terms_from_data(model, data, dq_full, obstacles, active_links, self_collision_link_pair, d_margin)
 
     rows_h = []
     rows_Lf_h = []
@@ -511,143 +507,35 @@ def compute_all_pair_terms(
     rows_Lg = []
     rows_mask = []
 
-    # ------------------------------------------------------------------
-    # robot-obstacle rows: fixed obstacle slots 0..MAX_OBSTACLES-1
-    # ------------------------------------------------------------------
-    for link_info in active_links:
-        start_frame_id = link_info["start_frame_id"]
-        end_frame_id = link_info["end_frame_id"]
-        link_radius_val = link_info["radius"]
-
-        p1 = data.oMf[start_frame_id].translation
-        p2 = data.oMf[end_frame_id].translation
-
-        J_start = pin.getFrameJacobian(
-            model, data, start_frame_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
-        )[:3, :]
-        J_end = pin.getFrameJacobian(
-            model, data, end_frame_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
-        )[:3, :]
-
-        robot_capsule = CapsuleKinematics(
-            p0=p1,
-            p1=p2,
-            radius=link_radius_val,
-            J0=J_start,
-            J1=J_end,
-            name=link_info["name"],
-        )
-
-        for obs_idx in range(MAX_OBSTACLES):
-            if obs_idx < len(obstacles) and obstacle_visible(obstacles[obs_idx]):
-                obs_item = obstacles[obs_idx]
-
-                obs_capsule = CapsuleKinematics(
-                    p0=obs_item["pose_start"],
-                    p1=obs_item["pose_end"],
-                    radius=obs_item["radius"],
-                    linear_velocity=obs_item["velocity"],
-                    name=f"obs_{obs_idx}",
-                )
-
-                pair = compute_pair_geometry(
-                    robot_capsule,
-                    obs_capsule,
-                    dq=dq_full,
-                    d_margin=d_margin,
-                )
-
-                rows_h.append(float(pair.h))
-                rows_Lf_h.append(float(Lf_h(pair.p_rel, pair.v_rel)))
-                rows_vrel_sq2.append(float(2.0 * np.dot(pair.v_rel, pair.v_rel)))
-                rows_Lg.append(Lg_psi(pair.J_a, pair.p_rel, NUM_ARM_JOINTS).astype(float))
-
-                # Davide robot-obstacle activation logic
-                active = 1.0 if pair.h < 0.07 else 0.0
-                rows_mask.append(active)
-
-            else:
-                # padded dummy obstacle slot
-                rows_h.append(0.0)
-                rows_Lf_h.append(0.0)
-                rows_vrel_sq2.append(0.0)
-                rows_Lg.append(np.zeros(NUM_ARM_JOINTS, dtype=float))
-                rows_mask.append(0.0)
-
-    # ------------------------------------------------------------------
-    # self-collision rows: fixed order from self_collision_link_pair
-    # ------------------------------------------------------------------
-    for link1, link2 in self_collision_link_pair:
-        link1_info = next((l for l in active_links if l["name"] == link1), None)
-        link2_info = next((l for l in active_links if l["name"] == link2), None)
-
-        if link1_info is None or link2_info is None:
-            rows_h.append(0.0)
-            rows_Lf_h.append(0.0)
-            rows_vrel_sq2.append(0.0)
-            rows_Lg.append(np.zeros(NUM_ARM_JOINTS, dtype=float))
-            rows_mask.append(0.0)
-            continue
-
-        start_frame_id_1 = link1_info["start_frame_id"]
-        end_frame_id_1 = link1_info["end_frame_id"]
-        link_radius_val_1 = link1_info["radius"]
-
-        start_frame_id_2 = link2_info["start_frame_id"]
-        end_frame_id_2 = link2_info["end_frame_id"]
-        link_radius_val_2 = link2_info["radius"]
-
-        p1_1 = data.oMf[start_frame_id_1].translation
-        p2_1 = data.oMf[end_frame_id_1].translation
-        p1_2 = data.oMf[start_frame_id_2].translation
-        p2_2 = data.oMf[end_frame_id_2].translation
-
-        J1_start = pin.getFrameJacobian(
-            model, data, start_frame_id_1, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
-        )[:3, :]
-        J1_end = pin.getFrameJacobian(
-            model, data, end_frame_id_1, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
-        )[:3, :]
-
-        J2_start = pin.getFrameJacobian(
-            model, data, start_frame_id_2, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
-        )[:3, :]
-        J2_end = pin.getFrameJacobian(
-            model, data, end_frame_id_2, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
-        )[:3, :]
-
-        link1_capsule = CapsuleKinematics(
-            p0=p1_1,
-            p1=p2_1,
-            radius=link_radius_val_1,
-            J0=J1_start,
-            J1=J1_end,
-            name=link1,
-        )
-
-        link2_capsule = CapsuleKinematics(
-            p0=p1_2,
-            p1=p2_2,
-            radius=link_radius_val_2,
-            J0=J2_start,
-            J1=J2_end,
-            name=link2,
-        )
-
-        pair = compute_pair_geometry(
-            link1_capsule,
-            link2_capsule,
-            dq=dq_full,
-        )
-
+    def add_row(pair, h_active):
         rows_h.append(float(pair.h))
-        rows_Lf_h.append(float(Lf_h(pair.p_rel, pair.v_rel)))
-        rows_vrel_sq2.append(float(2.0 * np.dot(pair.v_rel, pair.v_rel)))
-        rows_Lg.append(Lg_psi(pair.J_rel, pair.p_rel, NUM_ARM_JOINTS).astype(float))
+        rows_Lf_h.append(float(pair.Lf_h))
+        rows_vrel_sq2.append(pair.vrel_sq2)
+        rows_Lg.append(pair.Lg)
+        rows_mask.append(1.0 if pair.h < h_active else 0.0)  # Davide's activation logic
 
-        # Davide self-collision activation logic
-        active = 1.0 if pair.h < 0.03 else 0.0
-        rows_mask.append(active)
+    def add_padding():
+        rows_h.append(0.0)
+        rows_Lf_h.append(0.0)
+        rows_vrel_sq2.append(0.0)
+        rows_Lg.append(np.zeros(NUM_ARM_JOINTS, dtype=float))
+        rows_mask.append(0.0)
+
+    # robot-obstacle rows: fixed obstacle slots 0..MAX_OBSTACLES-1 (missing or hidden: padded slot)
+    for li in range(len(active_links)):
+        for obs_idx in range(MAX_OBSTACLES):
+            pair = terms.obs[li][obs_idx] if obs_idx < len(obstacles) else None
+            if pair is not None:
+                add_row(pair, 0.07)
+            else:
+                add_padding()
+
+    # self-collision rows: fixed order from self_collision_link_pair
+    for pair in terms.self:
+        if pair is not None:
+            add_row(pair, 0.03)
+        else:
+            add_padding()
 
     h_all = np.array(rows_h, dtype=float)
     Lf_h_all = np.array(rows_Lf_h, dtype=float)
