@@ -1,6 +1,6 @@
 # Direct OSQP backend for the hard QP
 
-Goal: replace the per-call cvxpy build of the hard QP in the evaluation/ES rollout with a persistent `osqp` solver, to make ES, grid and RL runs faster without changing results. Opt-in flag `--qp-backend osqp_direct` (default `cvxpy` unchanged; also in `train_es.py`). Controller for all numbers: `nn_g12_fallback_recover --const-gains 40 2 --recover-beta 200 --joint-limit-mode brake --brake-margin 0.05 --nominal-ns-damping 20 --qp-fail-backup stop --sim-substeps 1 --obstacle-timing measured`, hard env set A. Data in `data/osqp_direct/`.
+Goal: replace the per-call cvxpy build of the hard QP in the evaluation/ES rollout with a persistent `osqp` solver, to make ES, grid and RL runs faster without changing results. Opt-in flag `--qp-backend osqp_direct` (default `cvxpy` unchanged; also in `train_es.py`). Afterwards, two bitwise-identical speed-ups of the collision geometry (both backends, no flag). Controller for all numbers: `nn_g12_fallback_recover --const-gains 40 2 --recover-beta 200 --joint-limit-mode brake --brake-margin 0.05 --nominal-ns-damping 20 --qp-fail-backup stop --sim-substeps 1 --obstacle-timing measured`, hard env set A. Data in `data/osqp_direct/`.
 
 ## Step 0: profile (set A scenario_0043, 408 steps, safe success)
 
@@ -57,10 +57,35 @@ Why the 7-variable form failed: on 47 of its 48 extra QP fails, OSQP stopped at 
 | set A, 10 parallel jobs: direct | 6.0 | 0.57 | 4.6 | 122 s |
 | set A, 10 parallel jobs: direct, warm start | 6.0 | 0.39 | 4.4 | 115 s |
 
-- About 2.4× per rollout; the QP itself is about 20× faster. Geometry/Pinocchio (about 2.5–3 ms per step) is now the main cost, which caps the speed-up near 2.5×.
+- About 2.4× per rollout; the QP itself is about 20× faster. Geometry/Pinocchio (about 2.5–3 ms per step) is now the main cost, which caps the speed-up near 2.5× (addressed in the next section).
 - Warm start saves about 1 % per step and agrees less (97.5 %): not worth it.
+
+## Geometry speed-ups (after the QP change)
+
+With the direct backend, the collision geometry took about 80 % of a rollout (cProfile, scenario_0043: pair terms 0.84 s + barrier metrics 0.79 s of 2.0 s); the QP about 5 %. Two changes, both bitwise-identical, so no flag; they apply to both backends:
+
+1. **Geometry once per step** (cd524ac). `compute_barrier_metrics` (end of step k) and `compute_all_pair_terms` (rows of step k+1) each ran the kinematics and all 43 pair geometries. With measured timing both see the same q, dq and obstacles. The rollout now keeps the end-of-step pair values (`pair_geometry_terms`) and passes them to the next step's rows (`terms=`) when the inputs match bitwise. Legacy timing, substeps, spawn and backup steps recompute as before.
+2. **Batched pair geometry** (a4b871b). All pairs of a state at once in NumPy (`closest_points_between_segments_batch`, `dot3_rows` in `sim/geometry.py`; `_pair_terms_from_data` in `sim/rollout.py`, the per-pair loop kept as `_pair_terms_from_data_loop`). Same operations in the same order: the closest-point branches as masks; 3-vector dots summed as `np.dot` (BLAS) sums them, starting from 0.0 (otherwise a zero sum came out as −0.0); J·dq as a batched `matmul`, i.e. the same BLAS call per pair. This relies on the NumPy/BLAS build: rerun the check below after a library upgrade.
+
+Checks (for each change):
+- Set A, 200 runs, both backends, vs the previous code: summaries and all step rows bitwise-identical (cvxpy 152 435, direct 152 098 rows), so the cvxpy run still equals the Part 4 run.
+- Old vs new code on the paths set A does not use: substeps (N = 10) with pair-row and obstacle logging, legacy timing, the brake backup, `od_hocbf`: identical.
+- `verify.sh eval` passed. `verify.sh quick` is unchanged: it fails only `tables_values.csv`, which fails without these changes too (the `outcome_*` table columns were added after its baseline was recorded).
+- Batched vs loop on every state of real rollouts (`data/dev_tools/check_pair_terms.py`; hard env with substeps, default env, spawn scenarios with hidden obstacles): 267 035 pair evaluations, all bitwise-identical.
+
+| ms per step (set A wall time) | cvxpy | direct |
+|---|---|---|
+| one process, idle (scenario_0043, 3 repeats): QP change only | 7.7 | 3.1 |
+| + geometry once per step | 6.5 | 1.9 |
+| + batched geometry | 5.6 | 1.15 |
+| set A, 10 parallel jobs: QP change only | 14.2 (267 s) | 6.0 (122 s) |
+| + geometry once per step | 12.1 (230 s) | 3.85 (80 s) |
+| + batched geometry | 10.6 (204 s) | 2.3 (53 s) |
+
+- Direct backend with both geometry changes vs the original cvxpy path: 7.7 → 1.15 ms per step idle (6.7×), 14.2 → 2.3 ms per step with 10 jobs (6.1×), set A 267 → 53 s (5.0×; the wall time is set by the slowest shard, mostly 3000-step timeouts).
+- The cvxpy default also gains about 1.4× (7.7 → 5.6 ms per step), with bitwise-identical results.
 
 ## Status
 
-- Defaults unchanged (`cvxpy`). For ES/grid runs, the direct backend (lifted form, warm start off) agrees with cvxpy to round-off per QP and on 98.5 % of outcomes. It does not reproduce existing cvxpy results bit for bit, so comparisons should not mix backends: rerun the baseline with the same backend.
-- Scripts: `data/osqp_direct/run_step2.sh` (runs), `compare_backends.py` (agreement table), `step2_analysis.py` (flip context), `step2_qp_diag.py` and `step2_qpfail_check.py` (failing QPs), `profile/` (Step 0).
+- QP backend default unchanged (`cvxpy`); the geometry changes apply to every run and change no result. For ES/grid runs, the direct backend (lifted form, warm start off) agrees with cvxpy to round-off per QP and on 98.5 % of outcomes. It does not reproduce existing cvxpy results bit for bit, so comparisons should not mix backends: rerun the baseline with the same backend.
+- Scripts: `data/osqp_direct/run_step2.sh` (runs), `compare_backends.py` (agreement table), `step2_analysis.py` (flip context), `step2_qp_diag.py` and `step2_qpfail_check.py` (failing QPs), `profile/` (Step 0); geometry checks and timings in `geomcache/` (once per step) and `geomvec/` (batched), `oldnew.sh` there (old vs new code), `data/dev_tools/check_pair_terms.py` (batched vs loop).
