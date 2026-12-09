@@ -8,7 +8,13 @@ import yaml
 import numpy as np
 import pinocchio as pin
 
-from fr3_hocbf.sim.geometry import CapsuleKinematics, closest_points_between_segments, compute_pair_geometry
+from fr3_hocbf.sim.geometry import (
+    CapsuleKinematics,
+    closest_points_between_segments,
+    closest_points_between_segments_batch,
+    compute_pair_geometry,
+    dot3_rows,
+)
 from fr3_hocbf.sim.nominal_controller import nominal_controller_js_standalone
 from fr3_hocbf.sim.qp_data import get_joint_limits
 from fr3_hocbf.sim.qp_solver import (
@@ -310,7 +316,9 @@ def _pair_entry(pair, J_lg) -> SimpleNamespace:
     )
 
 
-def _pair_terms_from_data(model, data, dq_full, obstacles, active_links, self_collision_link_pair, d_margin):
+def _pair_terms_from_data_loop(model, data, dq_full, obstacles, active_links, self_collision_link_pair, d_margin):
+    """Reference implementation, one pair at a time with compute_pair_geometry (_pair_terms_from_data computes the
+    same values for all pairs at once; data/dev_tools/check_pair_terms.py compares the two)."""
     obs_terms = []
     for link_info in active_links:
         robot_capsule = _link_capsule(model, data, link_info)
@@ -340,6 +348,74 @@ def _pair_terms_from_data(model, data, dq_full, obstacles, active_links, self_co
         pair = compute_pair_geometry(_link_capsule(model, data, link1_info), _link_capsule(model, data, link2_info),
                                      dq=dq_full)
         self_terms.append(_pair_entry(pair, pair.J_rel))
+    return SimpleNamespace(obs=obs_terms, self=self_terms)
+
+
+def _pair_terms_from_data(model, data, dq_full, obstacles, active_links, self_collision_link_pair, d_margin):
+    """The pair values of _pair_terms_from_data_loop for all pairs at once (NumPy batches): the same operations in the
+    same order (3-vector dots summed as np.dot sums them, J dq as a batched matmul, i.e. the same BLAS call per pair),
+    so bitwise the same values."""
+    dq = np.asarray(dq_full, dtype=float)
+    caps = [_link_capsule(model, data, link_info) for link_info in active_links]
+    link_index = {}
+    for i, link_info in enumerate(active_links):
+        link_index.setdefault(link_info["name"], i)  # first match, as next(...) in the loop version
+
+    obs_pairs = [(li, oi) for li in range(len(caps)) for oi, ob in enumerate(obstacles) if obstacle_visible(ob)]
+    self_pairs = [(si, link_index[a], link_index[b]) for si, (a, b) in enumerate(self_collision_link_pair)
+                  if a in link_index and b in link_index]
+    n_obs = len(obs_pairs)
+    obs_terms = [[None] * len(obstacles) for _ in active_links]
+    self_terms = [None] * len(self_collision_link_pair)
+    if n_obs + len(self_pairs) == 0:
+        return SimpleNamespace(obs=obs_terms, self=self_terms)
+
+    L0 = np.array([c.p0 for c in caps])
+    L1 = np.array([c.p1 for c in caps])
+    LR = np.array([c.radius for c in caps])
+    LJ0 = np.stack([c.J0 for c in caps])
+    LJ1 = np.stack([c.J1 for c in caps])
+    obs_caps = [CapsuleKinematics(p0=obstacles[oi]["pose_start"], p1=obstacles[oi]["pose_end"],
+                                  radius=obstacles[oi]["radius"], linear_velocity=obstacles[oi]["velocity"])
+                for _, oi in obs_pairs]
+
+    la = np.array([li for li, _ in obs_pairs] + [i for _, i, _ in self_pairs], dtype=int)  # side a: robot link
+    lb = np.array([j for _, _, j in self_pairs], dtype=int)  # side b of the self pairs
+    empty3 = np.empty((0, 3))
+    B0 = np.concatenate([np.array([c.p0 for c in obs_caps]).reshape(-1, 3), L0[lb]])
+    B1 = np.concatenate([np.array([c.p1 for c in obs_caps]).reshape(-1, 3), L1[lb]])
+    rb = np.concatenate([np.array([c.radius for c in obs_caps], dtype=float), LR[lb]])
+    margin = np.concatenate([np.full(n_obs, float(d_margin)), np.zeros(len(self_pairs))])  # self pairs: no margin
+    ra = LR[la]
+
+    c_a, c_b, s, t = closest_points_between_segments_batch(L0[la], L1[la], B0, B1)
+    p_rel = c_a - c_b
+    p_sq = dot3_rows(p_rel, p_rel)
+    dist_surfaces = np.sqrt(p_sq) - (ra + rb)
+    r_eff = (ra + rb) + margin
+    h = p_sq - r_eff * r_eff
+
+    J_a = (1.0 - s)[:, None, None] * LJ0[la] + s[:, None, None] * LJ1[la]
+    v_a = J_a @ dq
+    ts = t[n_obs:]
+    J_b_self = (1.0 - ts)[:, None, None] * LJ0[lb] + ts[:, None, None] * LJ1[lb]
+    v_b = np.concatenate([np.array([c.linear_velocity for c in obs_caps]).reshape(-1, 3) if n_obs else empty3,
+                          J_b_self @ dq])
+    v_rel = v_a - v_b
+    Lf = 2.0 * dot3_rows(p_rel, v_rel)
+    vrel_sq2 = 2.0 * dot3_rows(v_rel, v_rel)
+    J_lg = np.concatenate([J_a[:n_obs], J_a[n_obs:] - J_b_self])[:, :, :NUM_ARM_JOINTS]  # obstacles: J_a; self: J_rel
+    # 2 p_rel . J (np.dot of a 3-vector and a 3 x 7 matrix), summed in BLAS order from 0
+    Lg = 2.0 * (((0.0 + p_rel[:, 0, None] * J_lg[:, 0]) + p_rel[:, 1, None] * J_lg[:, 1]) + p_rel[:, 2, None] * J_lg[:, 2])
+
+    def entry(k):
+        return SimpleNamespace(h=float(h[k]), dist_surfaces=float(dist_surfaces[k]), p_rel=p_rel[k], v_a=v_a[k],
+                               v_b=v_b[k], Lf_h=Lf[k], vrel_sq2=float(vrel_sq2[k]), Lg=Lg[k])
+
+    for k, (li, oi) in enumerate(obs_pairs):
+        obs_terms[li][oi] = entry(k)
+    for k, (si, _, _) in enumerate(self_pairs):
+        self_terms[si] = entry(n_obs + k)
     return SimpleNamespace(obs=obs_terms, self=self_terms)
 
 

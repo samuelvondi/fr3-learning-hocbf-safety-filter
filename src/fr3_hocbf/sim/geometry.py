@@ -212,6 +212,71 @@ def closest_points_between_segments(
     return c1, c2, s, t
 
 
+def dot3_rows(x: Array, y: Array) -> Array:
+    """Row-wise dot products of (P, 3) arrays, summed as np.dot (BLAS) sums 3-vectors, ((0 + x0 y0) + x1 y1) + x2 y2,
+    so each value is bitwise the same as np.dot(x[i], y[i]) (the 0 start gives +0.0, not -0.0, for a zero sum)."""
+    return ((0.0 + x[:, 0] * y[:, 0]) + x[:, 1] * y[:, 1]) + x[:, 2] * y[:, 2]
+
+
+def closest_points_between_segments_batch(
+    p1: Array,
+    p2: Array,
+    q1: Array,
+    q2: Array,
+    eps: float = EPS,
+) -> Tuple[Array, Array, Array, Array]:
+    """
+    closest_points_between_segments for P segment pairs at once ((P, 3) endpoint arrays). Same branches, in the
+    same order, as masks, and the same floating-point operations: bitwise the same c1, c2, s, t per pair.
+    """
+    u = p2 - p1
+    v = q2 - q1
+    w = p1 - q1
+
+    a = dot3_rows(u, u)
+    b = dot3_rows(u, v)
+    c = dot3_rows(v, v)
+    d = dot3_rows(u, w)
+    e = dot3_rows(v, w)
+    D = a * c - b * b
+    a_deg = a <= eps  # first segment is a point
+    c_deg = c <= eps  # second segment is a point
+
+    with np.errstate(divide="ignore", invalid="ignore"):  # masked-out branches may divide by ~0
+        # general case
+        par = D <= eps  # nearly parallel
+        sN = np.where(par, 0.0, b * e - c * d)
+        sD = np.where(par, 1.0, D)
+        tN = np.where(par, e, a * e - b * d)
+        tD = np.where(par, c, D)
+        s_lo = ~par & (sN < 0.0)
+        s_hi = ~par & ~s_lo & (sN > sD)
+        tN = np.where(s_lo, e, np.where(s_hi, e + b, tN))
+        tD = np.where(s_lo | s_hi, c, tD)
+        sN = np.where(s_lo, 0.0, np.where(s_hi, sD, sN))
+
+        t_lo = tN < 0.0
+        t_hi = ~t_lo & (tN > tD)
+        r = np.where(t_lo, -d, -d + b)  # numerator of s at the clamped t
+        sN_t = np.where(r < 0.0, 0.0, np.where(r > a, sD, r))
+        sD_t = np.where((r < 0.0) | (r > a), sD, a)
+        t_clamped = t_lo | t_hi
+        sN = np.where(t_clamped, sN_t, sN)
+        sD = np.where(t_clamped, sD_t, sD)
+        tN = np.where(t_lo, 0.0, np.where(t_hi, tD, tN))
+
+        s = np.clip(np.where(np.abs(sN) <= eps, 0.0, sN / sD), 0.0, 1.0)
+        t = np.clip(np.where(np.abs(tN) <= eps, 0.0, tN / tD), 0.0, 1.0)
+
+        # degenerate segments
+        s = np.where(a_deg, 0.0, np.where(c_deg, np.clip(-d / a, 0.0, 1.0), s))
+        t = np.where(c_deg, 0.0, np.where(a_deg, np.clip(e / c, 0.0, 1.0), t))
+
+    c1 = np.where(a_deg[:, None], p1, p1 + s[:, None] * u)
+    c2 = np.where(c_deg[:, None], q1, q1 + t[:, None] * v)
+    return c1, c2, s, t
+
+
 def interpolate_point_on_segment(p0: Array, p1: Array, s: float) -> Array:
     p0 = _as_vec3(p0)
     p1 = _as_vec3(p1)
