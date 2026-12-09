@@ -68,6 +68,7 @@ from fr3_hocbf.sim.rollout import (
     MAX_OBSTACLES,
 )
 from fr3_hocbf.sim.backup import backup_input
+from fr3_hocbf.sim.osqp_direct import DirectHardQP
 from fr3_hocbf.sim.nominal_controller import nominal_controller_js_standalone
 from fr3_hocbf.sim.qp_data import (
     NUM_PAIR_ROWS,
@@ -96,6 +97,26 @@ OPTIMAL_STATUSES = {cp.OPTIMAL, cp.OPTIMAL_INACCURATE}
 # ---------------------------------------------------------------------
 # hard QP solve
 # ---------------------------------------------------------------------
+# --qp-backend osqp_direct: persistent solvers, set up on first use in each process (worker) and reused.
+# One per call site ("main": the rollout's QP, "check": stop-cause checks), so that with --qp-warm-start the main
+# solve only warm-starts from its own previous solution.
+_DIRECT_QPS: dict = {}
+
+
+def _direct_qp(site: str, eps_abs: float, eps_rel: float, max_iter: int, warm_start: bool) -> DirectHardQP:
+    key = (site, float(eps_abs), float(eps_rel), int(max_iter), bool(warm_start))
+    if key not in _DIRECT_QPS:
+        _DIRECT_QPS[key] = DirectHardQP(NUM_TOTAL_ROWS, NUM_ARM_JOINTS, eps_abs=eps_abs, eps_rel=eps_rel,
+                                        max_iter=max_iter, warm_start=warm_start)
+    return _DIRECT_QPS[key]
+
+
+def reset_direct_qps() -> None:
+    """Clear warm-start state (called at the start of every rollout: results do not depend on the run order)."""
+    for solver in _DIRECT_QPS.values():
+        solver.reset()
+
+
 def solve_hard_qp_osqp(
     u_nom: np.ndarray,
     A_full: np.ndarray,
@@ -103,12 +124,24 @@ def solve_hard_qp_osqp(
     eps_abs: float = 1e-5,
     eps_rel: float = 1e-5,
     max_iter: int = 25000,
+    backend: str = "cvxpy",
+    warm_start: bool = False,
+    site: str = "main",
 ) -> tuple[np.ndarray, bool, str, float]:
     """
     Solve:
         min 0.5 ||u - u_nom||^2
         s.t. A_full u >= b_full
+
+    backend "cvxpy" (default): a new cvxpy problem per call, solved with OSQP.
+    backend "osqp_direct": a persistent OSQP solver per process (sim/osqp_direct.py), same OSQP problem and settings;
+    warm_start (osqp_direct only) starts from the previous solution of the same site.
     """
+    if backend == "osqp_direct":
+        return _direct_qp(site, eps_abs, eps_rel, max_iter, warm_start).solve(u_nom, A_full, b_full)
+    if backend != "cvxpy":
+        raise ValueError(f"unknown QP backend {backend!r}")
+
     u_nom = np.asarray(u_nom, dtype=float).reshape(NUM_ARM_JOINTS)
     A_full = np.asarray(A_full, dtype=float).reshape(NUM_TOTAL_ROWS, NUM_ARM_JOINTS)
     b_full = np.asarray(b_full, dtype=float).reshape(NUM_TOTAL_ROWS)
@@ -171,6 +204,8 @@ def build_and_solve_hard_qp_for_p12(
     eps_abs: float,
     eps_rel: float,
     max_iter: int,
+    qp_backend: str = "cvxpy",
+    qp_warm_start: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool, str, float]:
     """Build the hard FR3 QP for a candidate p1,p2 and solve it once."""
     u_nom, A_full, b_full, mask_full = build_full_qp_numpy(
@@ -200,6 +235,8 @@ def build_and_solve_hard_qp_for_p12(
         eps_abs=eps_abs,
         eps_rel=eps_rel,
         max_iter=max_iter,
+        backend=qp_backend,
+        warm_start=qp_warm_start,
     )
     return u_nom, A_full, b_full, mask_full, ddq_safe, qp_solved, qp_status, solve_time_s
 
@@ -316,7 +353,8 @@ def od_stop_cause(*, u_nom, A_full, b_full, active, psi, psi_eps, omega_min, arg
     b_box = b_full.copy()
     A_box[:NUM_PAIR_ROWS, :] = 0.0
     b_box[:NUM_PAIR_ROWS] = 0.0
-    _, box_ok, _, _ = solve_hard_qp_osqp(u_nom, A_box, b_box, args.eps_abs, args.eps_rel, args.max_iter)
+    _, box_ok, _, _ = solve_hard_qp_osqp(u_nom, A_box, b_box, args.eps_abs, args.eps_rel, args.max_iter,
+                                         backend=args.qp_backend, warm_start=args.qp_warm_start, site="check")
     if not box_ok:
         return "box_only"
     if np.any(active & (np.abs(psi) < psi_eps)):
@@ -386,7 +424,8 @@ def jl_stop_cause(*, u_nom, A_full, b_full, b_unbraked, args) -> str:
     if np.any(b[[0, 2, 4]].max(axis=0) > (-b[[1, 3, 5]]).min(axis=0)):
         return "box_only"
     if b_unbraked is not None:
-        _, ok, _, _ = solve_hard_qp_osqp(u_nom, A_full, b_unbraked, args.eps_abs, args.eps_rel, args.max_iter)
+        _, ok, _, _ = solve_hard_qp_osqp(u_nom, A_full, b_unbraked, args.eps_abs, args.eps_rel, args.max_iter,
+                                         backend=args.qp_backend, warm_start=args.qp_warm_start, site="check")
         if ok:
             return "brake_vs_hocbf"
     return "hocbf_rows"
@@ -429,6 +468,7 @@ def rollout_one_policy(
     # --const-gains / --model); fallback, recover and brake act on top as for the NN. Used by train/train_es.py.
     model = context["model"]
     data = model.createData()
+    reset_direct_qps()
     ee_frame_id = context["ee_frame_id"]
     active_links = context["active_links"]
     self_collision_link_pair = context["self_collision_link_pair"]
@@ -829,6 +869,7 @@ def rollout_one_policy(
             ddq_safe, qp_solved, qp_status, solve_time_s = solve_hard_qp_osqp(
                 u_nom=u_nom, A_full=A_full, b_full=b_full,
                 eps_abs=args.eps_abs, eps_rel=args.eps_rel, max_iter=args.max_iter,
+                backend=args.qp_backend, warm_start=args.qp_warm_start,
             )
             if not qp_solved:
                 jl_stop = jl_stop_cause(u_nom=u_nom, A_full=A_full, b_full=b_full, b_unbraked=b_unbraked, args=args)
@@ -854,6 +895,8 @@ def rollout_one_policy(
                 eps_abs=args.eps_abs,
                 eps_rel=args.eps_rel,
                 max_iter=args.max_iter,
+                qp_backend=args.qp_backend,
+                qp_warm_start=args.qp_warm_start,
             )
             if not qp_solved and mode in JL_MODES:
                 jl_stop = jl_stop_cause(u_nom=u_nom, A_full=A_full, b_full=b_full, b_unbraked=None, args=args)
@@ -1407,6 +1450,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--eps-abs", type=float, default=1e-5)
     parser.add_argument("--eps-rel", type=float, default=1e-5)
     parser.add_argument("--max-iter", type=int, default=25000)
+    parser.add_argument("--qp-backend", choices=("cvxpy", "osqp_direct"), default="cvxpy",
+                        help="Hard QP solver. cvxpy (default): a new cvxpy problem per call, solved with OSQP. "
+                             "osqp_direct: one persistent OSQP solver per process, only updated per call (faster; the "
+                             "same OSQP problem and settings as cvxpy builds, agrees to round-off, not bitwise). "
+                             "The od_hocbf QP stays on cvxpy.")
+    parser.add_argument("--qp-warm-start", action="store_true",
+                        help="osqp_direct only: warm-start each hard QP from the previous step's solution (reset at "
+                             "the start of every rollout). Default off: every solve starts cold, as with cvxpy.")
 
     parser.add_argument("--out-prefix", type=str, default="closed_loop_compare")
 
@@ -1421,6 +1472,10 @@ def main():
     args = build_arg_parser().parse_args()
     if args.sim_substeps < 1:
         raise ValueError("--sim-substeps must be >= 1")
+    if args.qp_warm_start and args.qp_backend != "osqp_direct":
+        raise ValueError("--qp-warm-start needs --qp-backend osqp_direct")
+    if args.qp_backend != "cvxpy":
+        print(f"hard QP backend = {args.qp_backend}, warm start = {args.qp_warm_start}")
 
     # The fallback caps live in gain_policies; set them on that module.
     gain_policies.GAMMA_MAX_LIMIT = float(args.p1_max)

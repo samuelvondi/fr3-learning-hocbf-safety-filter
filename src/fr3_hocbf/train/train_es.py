@@ -98,6 +98,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--nominal-ns-damping", type=float, default=20.0)
     p.add_argument("--sim-substeps", type=int, default=1)
     p.add_argument("--obstacle-timing", default="measured", choices=("legacy", "measured"))
+    p.add_argument("--qp-backend", default="cvxpy", choices=("cvxpy", "osqp_direct"),
+                   help="Hard QP solver of the rollouts (compare_rollout_policies --qp-backend).")
+    p.add_argument("--qp-warm-start", action="store_true", help="osqp_direct only (compare_rollout_policies --qp-warm-start).")
     # evaluation of a saved policy
     p.add_argument("--eval-theta", default=None, help="Path to a theta .npy, or 'anchor' (initial policy).")
     p.add_argument("--eval-list", default=None)
@@ -111,12 +114,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def eval_args(cfg: dict):
     from fr3_hocbf.evaluation.compare_rollout_policies import build_arg_parser
+    if cfg.get("qp_warm_start") and cfg.get("qp_backend") != "osqp_direct":
+        raise ValueError("--qp-warm-start needs --qp-backend osqp_direct")
     return build_arg_parser().parse_args([
         "unused", "--modes", MODE, "--recover-beta", str(cfg["recover_beta"]), "--joint-limit-mode", "brake",
         "--brake-margin", str(cfg["brake_margin"]), "--nominal-ns-damping", str(cfg["nominal_ns_damping"]),
         "--qp-fail-backup", "stop", "--sim-substeps", str(cfg["sim_substeps"]),
-        "--obstacle-timing", cfg["obstacle_timing"],
-    ])
+        "--obstacle-timing", cfg["obstacle_timing"], "--qp-backend", cfg.get("qp_backend", "cvxpy"),
+    ] + (["--qp-warm-start"] if cfg.get("qp_warm_start") else []))
 
 
 def make_net(cfg: dict) -> ESGainNet:
