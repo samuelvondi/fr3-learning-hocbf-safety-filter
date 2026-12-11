@@ -52,12 +52,12 @@ class WorkerEnv(FR3CbfEnv):
 
     def __init__(self, rank: int, n_envs: int, train: list[str], val: list[str], variant: str, use_filter: bool,
                  reward: RewardCfg, max_s: float | None, ns_damping: float = 0.0, ubar_decay: float | None = None,
-                 goal_tol: float | None = None):
+                 goal_tol: float | None = None, obs_target: bool = False):
         super().__init__(train, variant, use_filter, reward, max_s=max_s, ns_damping=ns_damping, ubar_decay=ubar_decay,
-                         goal_tol=goal_tol)
+                         goal_tol=goal_tol, obs_target=obs_target)
         self._share = val[rank::n_envs]
         self._val_env = FR3CbfEnv(val, variant, use_filter, reward, end_on_violation=False, max_s=max_s,
-                                  ns_damping=ns_damping)
+                                  ns_damping=ns_damping, obs_target=obs_target)
 
     def set_ubar(self, weights) -> None:
         super().set_ubar(weights)
@@ -148,8 +148,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--total-steps", type=float, default=1e7)
     p.add_argument("--resume", action="store_true", help="Continue from model.zip in --out-dir up to --total-steps.")
     p.add_argument("--init-from", default=None, metavar="DIR",
-                   help="New run in --out-dir that starts from the last checkpoint of another run (its PPO settings and "
-                        "step count carry on; reward, tolerance and cap are the ones given here).")
+                   help="New run in --out-dir that starts from the last checkpoint of another run: networks and step "
+                        "count carry on; all other settings are the ones given here.")
     p.add_argument("--train-list", default=TRAIN_LIST)
     p.add_argument("--val-n", type=int, default=50)
     p.add_argument("--val-every", type=float, default=5e5)
@@ -170,12 +170,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--corr-ref", choices=("nom", "box", "policy"), default=d.corr_ref)
     # nominal
     p.add_argument("--ns-damping", type=float, default=0.0, help="Null-space damping Kd in u_nom, direct variant only.")
+    p.add_argument("--obs-target", action="store_true", help="Direct variant: observe the smoothed goal (as train_imitation).")
+    p.add_argument("--init-policy", default=None, metavar="NPZ",
+                   help="New run whose actor starts from this policy (train/train_imitation.py); the critic starts untrained.")
+    p.add_argument("--critic-warmup", type=float, default=0.0, help="First steps in which only the critic is trained.")
     p.add_argument("--ubar", action="store_true", help="Learn u_bar, the past corrections of the stack (see above).")
     p.add_argument("--ubar-decay", type=float, default=0.5)
     p.add_argument("--stop-check", type=float, nargs=2, default=None, metavar=("STEPS", "SAFE"),
                    help="Stop at the first validation after STEPS if no validation so far reached SAFE %% safe success.")
+    p.add_argument("--stop-below", type=float, nargs=2, default=None, metavar=("SAFE", "N"),
+                   help="Stop when N validations in a row have less than SAFE %% safe success.")
     # PPO
     p.add_argument("--discount", type=float, default=0.998, help="0.998 at 50 Hz = 10 s horizon (a success takes ~8 s).")
+    p.add_argument("--gae-lambda", type=float, default=0.95, help="Credit window 0.02 s / (1 - discount * lambda): 0.95 = 0.4 s.")
     p.add_argument("--n-steps", type=int, default=1024)
     p.add_argument("--batch-size", type=int, default=1024)
     p.add_argument("--epochs", type=int, default=8)
@@ -208,7 +215,7 @@ def main():
 
     def make(rank):
         return lambda: WorkerEnv(rank, a.n_envs, train, val, a.variant, not a.no_filter, reward, a.max_s, a.ns_damping,
-                                 a.ubar_decay if a.ubar else None, a.goal_tol)
+                                 a.ubar_decay if a.ubar else None, a.goal_tol, a.obs_target)
 
     class Val(BaseCallback):
         """Validation before an update cycle, every --val-every steps; logs the training episodes in between."""
@@ -218,6 +225,7 @@ def main():
             self.next, self.eps, self.t = 0, [], time.time()
             self.best = json.load(open(out / "best.json")) if a.resume and (out / "best.json").exists() else None
             self.stop, self.X, self.Y, self.r2 = False, [], [], float("nan")
+            self.low, self.frozen = 0, False
 
         def _on_training_start(self) -> None:
             if a.ubar:
@@ -239,6 +247,13 @@ def main():
                 self.training_env.env_method("set_ubar", ubar.weights())
 
         def _on_rollout_start(self) -> None:
+            frozen = self.num_timesteps < a.critic_warmup
+            if frozen != self.frozen:
+                pi = self.model.policy
+                for q in (*pi.mlp_extractor.policy_net.parameters(), *pi.action_net.parameters(), pi.log_std):
+                    q.requires_grad_(not frozen)
+                self.frozen = frozen
+                print(f"[{self.num_timesteps:>9d}] actor {'fixed, training the critic only' if frozen else 'released'}", flush=True)
             if self.num_timesteps >= self.next:
                 self.next = self.num_timesteps + int(a.val_every)
                 self.validate()
@@ -259,6 +274,11 @@ def main():
             if a.stop_check and step >= a.stop_check[0] and self.best["key"][0] < a.stop_check[1]:
                 self.stop = True
                 print(f"stop: best val safe success {self.best['key'][0]:.0f} % < {a.stop_check[1]:.0f} %", flush=True)
+            if a.stop_below:
+                self.low = self.low + 1 if v["safe_success"] < a.stop_below[0] else 0
+                if self.low >= a.stop_below[1]:
+                    self.stop = True
+                    print(f"stop: {self.low} validations in a row below {a.stop_below[0]:.0f} %", flush=True)
             self.model.save(out / "model.zip")
             if a.ubar:
                 torch.save(ubar.state(), out / "ubar.pt")
@@ -279,16 +299,27 @@ def main():
             base = [s for part in vec.env_method("run_base") for s in part]
             json.dump({"val": summary(base), "val_runs": base}, open(out / "val_base.json", "w"), indent=1)
             print(f"40/2 on the {len(val)} val scenarios: {short(summary(base))}", flush=True)
+        ppo = dict(n_steps=a.n_steps, batch_size=a.batch_size, n_epochs=a.epochs, learning_rate=a.lr, gamma=a.discount,
+                   gae_lambda=a.gae_lambda, ent_coef=a.ent_coef, target_kl=a.target_kl)
         if src is not None:
             env = VecNormalize.load(str(src / "vecnorm.pkl"), vec)
-            model = PPO.load(src / "model.zip", env=env)
+            model = PPO.load(src / "model.zip", env=env, device="cpu", **ppo)
+            print(f"continue from {src} at step {model.num_timesteps}: gae {model.rollout_buffer.gae_lambda}, "
+                  f"buffer {model.rollout_buffer.buffer_size} x {a.n_envs}, lr {model.lr_schedule(1.0)}, "
+                  f"std {float(model.policy.log_std.exp().mean()):.2f}", flush=True)
         else:
             env = VecNormalize(vec, norm_obs=False, norm_reward=True, gamma=a.discount)
             log_std = a.log_std if a.log_std is not None else (-2.0 if a.variant == "residual" else -1.0)
             net = [a.hidden, a.hidden]
-            model = PPO("MlpPolicy", env, n_steps=a.n_steps, batch_size=a.batch_size, n_epochs=a.epochs,
-                        learning_rate=a.lr, gamma=a.discount, ent_coef=a.ent_coef, target_kl=a.target_kl, seed=a.seed,
+            model = PPO("MlpPolicy", env, seed=a.seed, **ppo,
                         policy_kwargs=dict(net_arch=dict(pi=net, vf=net), log_std_init=log_std), device="cpu")
+        if a.init_policy:
+            z = np.load(a.init_policy)
+            lin = [m for m in model.policy.mlp_extractor.policy_net if isinstance(m, torch.nn.Linear)] + [model.policy.action_net]
+            with torch.no_grad():
+                for i, m in enumerate(lin):
+                    m.weight.copy_(torch.as_tensor(z[f"W{i}"]))
+                    m.bias.copy_(torch.as_tensor(z[f"b{i}"]))
         # the NumPy policy used in validation and evaluation must be the SB3 mean policy
         x = np.random.default_rng(0).normal(size=(64, env.observation_space.shape[0])).astype(np.float32)
         mlp = NumpyMlp(policy_weights(model.policy))
