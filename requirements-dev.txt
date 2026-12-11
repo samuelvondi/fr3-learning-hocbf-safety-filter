@@ -6,3 +6,7 @@
 
 -r requirements.txt
 pyflakes       == 4.0.3
+
+# RL training only (train/train_ppo.py, sim/gym_env.py)
+gymnasium      == 1.4.0
+stable-baselines3 == 2.9.2

@@ -464,10 +464,13 @@ def rollout_one_policy(
     obs_log: list[dict] | None = None,
     pair_log: list[dict] | None = None,
     gain_fn=None,
+    u_nom_fn=None,
 ) -> tuple[dict, list[dict]]:
     # gain_fn (opt-in, default None = unchanged): callable(k=, q_arm=, dq_arm=, ddq_nominal=, joint_limits=,
     # all_pair_terms=, dt=) -> (gamma, beta) used as the "NN" output of the shared-gain NN modes (instead of
     # --const-gains / --model); fallback, recover and brake act on top as for the NN. Used by train/train_es.py.
+    # u_nom_fn (opt-in, default None = unchanged): replaces the PD nominal acceleration before everything that uses it
+    # (QP, intervention_l2, ddq_nom columns); see policy/rl_policy.RLNominal (--rl-policy).
     model = context["model"]
     data = model.createData()
     reset_direct_qps()
@@ -586,6 +589,10 @@ def rollout_one_policy(
             ns_damping=float(args.nominal_ns_damping),
             alpha=nom_alpha,
         )
+        if u_nom_fn is not None:
+            ddq_nominal = u_nom_fn(data=data, q_full=q_full, dq_full=dq_full, obstacles=row_obstacles, goal=goal,
+                                   d_margin=d_margin, target=target_next, ddq_nominal=ddq_nominal,
+                                   pair_terms=geom_cache[1] if cached else None)
 
         h_feat_all = all_pair_terms["h_all"].copy()
         Lf_h_feat_all = all_pair_terms["Lf_h_all"].copy()
@@ -1425,6 +1432,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
                              "ddq_nom -= Kd * (I - J+ J) dq. 0 (default) leaves the nominal unchanged.")
     parser.add_argument("--dump-failed-qp", type=str, default=None,
                         help="Debug: directory for an .npz dump of every infeasible QP (nn_g12_fallback(_recover) only).")
+    parser.add_argument("--rl-policy", type=str, default=None,
+                        help="All modes: policy .npz of train/train_ppo.py that replaces the PD nominal u_nom (direct "
+                             "policy) or adds to it (residual policy; recognised by the network's input size).")
     parser.add_argument("--nominal-target-tau", type=float, default=None,
                         help="Nominal target smoothing as a time constant tau (s): alpha = 1 - exp(-dt/tau) per step. "
                              "Default: alpha = 0.01 per step (time constant depends on dt; 1.990 s at dt = 0.02).")
@@ -1539,6 +1549,12 @@ def main():
     print("modes =", modes)
 
     context = make_rollout_context()
+    u_nom_fn = None
+    if args.rl_policy is not None:
+        from fr3_hocbf.policy.rl_policy import RLNominal
+
+        u_nom_fn = RLNominal(args.rl_policy, context)
+        print(f"RL policy = {args.rl_policy} ({u_nom_fn.variant})")
 
     all_summaries: list[dict] = []
     all_rows: list[dict] = []
@@ -1564,6 +1580,7 @@ def main():
                 jl_log=all_jl_rows,
                 obs_log=all_obs_rows,
                 pair_log=all_pair_rows,
+                u_nom_fn=u_nom_fn,
             )
             all_summaries.append(summary)
             all_rows.extend(rows)
