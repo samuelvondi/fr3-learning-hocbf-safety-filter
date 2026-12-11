@@ -84,12 +84,13 @@ class FR3CbfEnv(gym.Env):
 
     def __init__(self, scenarios, variant: str = "residual", use_filter: bool = True, reward: RewardCfg | None = None,
                  end_on_violation: bool = True, track_pd: bool = False, max_s: float | None = None,
-                 ns_damping: float = 0.0, ubar_decay: float | None = None, goal_tol: float | None = None):
+                 ns_damping: float = 0.0, ubar_decay: float | None = None, goal_tol: float | None = None,
+                 obs_target: bool = False):
         """scenarios: list of YAML paths, drawn uniformly at reset. track_pd: also run the PD in the direct variant
         (only for checks: pd_nominal()). max_s: episode cap in seconds (None: the scenario's 60 s, as the evaluation).
         ns_damping: Kd of the null-space damping, direct variant only (the PD has its own). ubar_decay: if given, step()
         returns info["ubar_target"] = ubar_decay * u_bar + (u_safe - u_nom), the next target of u_bar at this state.
-        goal_tol: goal tolerance in m (None: the scenario's 0.02)."""
+        goal_tol: goal tolerance in m (None: the scenario's 0.02). obs_target: direct variant observes the smoothed goal."""
         if variant not in VARIANTS:
             raise ValueError(f"unknown variant {variant!r}")
         self.scenarios = [str(s) for s in scenarios]
@@ -101,6 +102,7 @@ class FR3CbfEnv(gym.Env):
         self.dt = float(self.args.dt)
         self.max_s = float("inf") if max_s is None else float(max_s)
         self.goal_tol = goal_tol
+        self.obs_target = bool(obs_target)
         self._with_pd = variant == "residual" or track_pd
         if ns_damping and variant != "direct":
             raise ValueError("ns_damping is for the direct variant (the PD of the residual variant has its own)")
@@ -110,7 +112,7 @@ class FR3CbfEnv(gym.Env):
         self.self_pairs, self.limits = ctx["self_collision_link_pair"], ctx["joint_limits"]
         self.data = self.model.createData()
         self._cache: dict = {}
-        self.observation_space = gym.spaces.Box(-np.inf, np.inf, (obs_dim(variant),), np.float32)
+        self.observation_space = gym.spaces.Box(-np.inf, np.inf, (obs_dim(variant, self.obs_target),), np.float32)
         self.action_space = gym.spaces.Box(-ACTION_BOUND, ACTION_BOUND, (NUM_ARM_JOINTS,), np.float32)
 
     # ------------------------------------------------------------------ reset
@@ -150,6 +152,8 @@ class FR3CbfEnv(gym.Env):
                 model=self.model, data=self.data, ee_frame_id=self.ee_id, q_arm_curr=self.q[:NUM_ARM_JOINTS].copy(),
                 dq_arm_curr=self.dq[:NUM_ARM_JOINTS].copy(), target_ee_pos_cartesian=self.goal, target=self.target,
                 ns_damping=float(self.args.nominal_ns_damping), alpha=None)
+        elif self.obs_target:
+            self._target_next = (1.0 - 0.01) * self.target + 0.01 * self.goal  # the PD's target filter
 
     def pd_nominal(self) -> np.ndarray:
         """The PD nominal acceleration of the current state (residual variant or track_pd)."""
@@ -165,7 +169,7 @@ class FR3CbfEnv(gym.Env):
         return rl_observation(variant=self.variant, q_arm=self.q[:NUM_ARM_JOINTS], dq_arm=self.dq[:NUM_ARM_JOINTS],
                               ee_pos=self.data.oMf[self.ee_id].translation.copy(), J_ee_pos=J[:3, :NUM_ARM_JOINTS],
                               goal=self.goal, obstacles=self.obstacles, pair_terms=self.terms,
-                              target=self._target_next if residual else None, u_pd=self._u_pd if residual else None)
+                              target=self._target_next if residual or self.obs_target else None, u_pd=self._u_pd if residual else None)
 
     # ------------------------------------------------------------------ step
     def set_ubar(self, weights: dict | None) -> None:
@@ -259,7 +263,7 @@ class FR3CbfEnv(gym.Env):
         ep["out_of_limits"] += int(np.any(self.q[:7] > self.limits["q_max_arm"] + 1e-6)
                                    or np.any(self.q[:7] < self.limits["q_min_arm"] - 1e-6)
                                    or np.any(np.abs(self.dq[:7]) > self.limits["dq_max_arm"] + 1e-6))
-        if self._with_pd:
+        if self._with_pd or self.obs_target:
             self.target = self._target_next
 
         self.last = {"u_nom": u_nom, "u_safe": u, "u_box": u_box, "h": h}  # for checks and plots; not in info (pickled every step)

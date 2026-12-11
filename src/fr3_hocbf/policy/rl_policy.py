@@ -13,7 +13,8 @@ Observation, fixed scaling (no running statistics), clipped to +-OBS_CLIP:
     per obstacle slot (5 x 14; zeros if absent or hidden):
         capsule centre - ee (3) / 0.5 m, capsule half axis (3) / 0.25 m, velocity (3) / 0.4 m/s, radius / 0.2 m,
         closest surface distance to any link / 0.2 m, unit normal of that closest pair (3, obstacle -> link)
-    residual only: smoothed PD target - ee (3) / 0.1 m, u_PD / DDQ_SCALE (7).
+    residual: smoothed PD target - ee (3) / 0.1 m, u_PD / DDQ_SCALE (7).
+    direct with obs_target: smoothed goal - ee (3) / 0.1 m (the same filter, no PD).
 """
 from __future__ import annotations
 
@@ -35,14 +36,15 @@ _Q_MID = 0.5 * (_LIM["q_max_arm"] + _LIM["q_min_arm"])
 _Q_HALF = 0.5 * (_LIM["q_max_arm"] - _LIM["q_min_arm"])
 
 
-def obs_dim(variant: str) -> int:
-    return 2 * NUM_ARM_JOINTS + 3 + NUM_ARM_JOINTS + MAX_OBSTACLES * OBS_DIM_PER_OBSTACLE + (10 if variant == "residual" else 0)
+def obs_dim(variant: str, obs_target: bool = False) -> int:
+    return (2 * NUM_ARM_JOINTS + 3 + NUM_ARM_JOINTS + MAX_OBSTACLES * OBS_DIM_PER_OBSTACLE
+            + (10 if variant == "residual" else 3 if obs_target else 0))
 
 
 def rl_observation(*, variant, q_arm, dq_arm, ee_pos, J_ee_pos, goal, obstacles, pair_terms, target=None, u_pd=None
                    ) -> np.ndarray:
     """pair_terms: sim.rollout.pair_geometry_terms of this state and these obstacles. target / u_pd: the PD's smoothed
-    target and output of this step (residual only). J_ee_pos: 3 x 7 position Jacobian of the end effector."""
+    target and output of this step (residual: both; direct with obs_target: target). J_ee_pos: 3 x 7 position Jacobian of the end effector."""
     e = goal - ee_pos
     out = [(q_arm - _Q_MID) / _Q_HALF, dq_arm / _LIM["dq_max_arm"], e / 0.5, np.linalg.pinv(J_ee_pos, rcond=0.01) @ e]
     slots = np.zeros((MAX_OBSTACLES, OBS_DIM_PER_OBSTACLE))
@@ -59,8 +61,10 @@ def rl_observation(*, variant, q_arm, dq_arm, ee_pos, J_ee_pos, goal, obstacles,
         s[10] = c.dist_surfaces / 0.2
         s[11:14] = c.p_rel / max(float(np.linalg.norm(c.p_rel)), 1e-9)
     out.append(slots.ravel())
-    if variant == "residual":
-        out += [(target - ee_pos) / 0.1, u_pd / DDQ_SCALE]
+    if target is not None:
+        out.append((target - ee_pos) / 0.1)
+    if u_pd is not None:
+        out.append(u_pd / DDQ_SCALE)
     return np.clip(np.concatenate(out), -OBS_CLIP, OBS_CLIP).astype(np.float32)
 
 
@@ -107,8 +111,8 @@ class RLNominal:
         self.net = NumpyMlp(z)
         self.ubar_net = NumpyMlp(z, "ubar_") if "ubar_W0" in z else None
         self.ns_damping = float(z.get("ns_damping", 0.0))
-        dims = {obs_dim(v): v for v in VARIANTS}
-        self.variant = dims[self.net.layers[0][0].shape[1]]
+        dims = {obs_dim(v, t): (v, t) for v, t in (("residual", False), ("direct", False), ("direct", True))}
+        self.variant, self.obs_target = dims[self.net.layers[0][0].shape[1]]
         self.ctx = context
 
     def __call__(self, *, data, q_full, dq_full, obstacles, goal, d_margin, target, ddq_nominal, pair_terms):
@@ -123,7 +127,7 @@ class RLNominal:
         obs = rl_observation(variant=self.variant, q_arm=q_full[:NUM_ARM_JOINTS], dq_arm=dq_full[:NUM_ARM_JOINTS],
                              ee_pos=data.oMf[c["ee_frame_id"]].translation.copy(), J_ee_pos=J[:3, :NUM_ARM_JOINTS],
                              goal=goal, obstacles=obstacles, pair_terms=pair_terms,
-                             target=target if residual else None, u_pd=ddq_nominal if residual else None)
+                             target=target if residual or self.obs_target else None, u_pd=ddq_nominal if residual else None)
         u = action_to_ddq(self.net(obs))
         if residual:
             u = ddq_nominal + u
