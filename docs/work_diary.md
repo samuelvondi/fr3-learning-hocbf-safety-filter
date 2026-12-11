@@ -8,6 +8,7 @@ High-level log of what was done. Results and findings are in the topic documents
 
 - New gym environment on the evaluation stack (`sim/gym_env.py`, checked bit for bit against the recorded 40/2 runs), policy code (`policy/rl_policy.py`), PPO trainer (`train/train_ppo.py`, stable-baselines3) and an opt-in `--rl-policy` flag in `compare_rollout_policies.py`.
 - Trained PD + NN (two runs) and a pure NN with a second network for past CBF corrections (u_bar), then a near-goal reward stage and a tuning stage; found and fixed a trainer error in the timeout handling.
+- Imitation learning of 40/2 (`train/train_imitation.py`, DAgger, four versions) as a start for PPO; PPO from it with three learning rates, a random-change control and a check of the PPO gradient signal.
 - Analyses in `data/rl_cbf/` (reward scale, critic, deadlocks, u_bar forgetting, wait-then-go baseline). Sets A and B untouched.
 - Findings in `rl_cbf_findings.md`.
 

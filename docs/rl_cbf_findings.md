@@ -6,7 +6,7 @@ Numbers are safe success / violation / QP fail / timeout in % of runs. One seed 
 
 ## Summary
 
-- **No learned policy beats 40/2 so far.** Reference on val (150 runs): 40/2 = 61 / 0 / 20 / 19 (60 s cap), 60 / 0 / 19 / 21 (30 s cap).
+- **No learned policy beats 40/2. Recommendation: stop the RL line.** Reference on val (150 runs): 40/2 = 61 / 0 / 20 / 19 (60 s cap), 60 / 0 / 19 / 21 (30 s cap).
 
 | Run | Nominal u_nom | Steps | Val at the end |
 |---|---|---|---|
@@ -15,10 +15,16 @@ Numbers are safe success / violation / QP fail / timeout in % of runs. One seed 
 | A + u_bar | NN + u_bar | 4M (stopped) | 3 / 0 / 13 / 84 |
 | A + u_bar, stage 1 | NN + u_bar | 4M → 14M | 15 / 0 / 22 / 63 |
 | A, stage 2 | NN | 14M → 16.2M (stopped) | 10 / 0 / 22 / 68 |
+| Imitation of 40/2 | NN | – | 57 / 0 / 15 / 29 (rounds 1–5: 51–57 % safe) |
+| PPO from the imitation, lr 3e-4 | NN | 2.1M (stopped itself) | 4 / 1 / 25 / 70 |
+| PPO from the imitation, lr 3e-5 | NN | 1.5M | 53 / 1 / 16 / 30 |
+| PPO from the imitation, lr 1e-5 | NN | 1.5M | 51 / 0 / 17 / 32 |
 
 - **Both B runs are invalid as a test of PD + NN:** a trainer error made deadlocks look valuable (Part 3).
 - **The pure NN learns to approach but not to finish.** After stage 1, 82 of its 95 stuck runs reach the goal when 40/2 takes over after 30 s.
 - **Stage 2 stalled because its updates were too few and too small**, so it says little about its reward (Part 6).
+- **Imitation works:** a pure NN that copies 40/2 comes close to it, not significantly worse (Part 8).
+- **PPO cannot improve that NN, because it gets no measurable learning signal** (Part 9): its updates do as much damage as random changes of the same size, and the gradients of two independent batches do not agree.
 - **The bar is above 40/2:** holding still for 2 s and then running 40/2 gives 66 / 0 / 15 / 19 (Part 7).
 
 ## Part 1: environment and check
@@ -118,8 +124,68 @@ Hold still behind the same stack for T seconds, then 40/2. Val, 60 s cap (`diag_
 - The moving obstacles pass once and never come back, so a policy can gain just by waiting. A learned policy that only reaches ~66 % may have learned no more than that.
 - Even standing still, 17 of 150 runs end in a QP fail within 4 s.
 
-## Next step (agreed in outline, not started)
+## Part 8: imitation of 40/2
 
-- Imitation: train the NN on successful 40/2 runs of the training scenarios, let it drive and have 40/2 label the states it drifts into, then improve it with PPO (critic first, with the policy fixed).
-- The NN's ±40 rad/s² limit is no obstacle: 40/2 with that limit on the imitation target has the same outcome in 149 of 150 val runs (`diag_imit_target.py`).
-- Still open from the spec: evaluation on sets A and B, trajectory plots, the no-filter ablation.
+Goal: give the pure NN a good start for PPO. Script: `train/train_imitation.py`.
+
+- Round 0: 40/2 drives on the 850 training scenarios; only its successes are kept (561 runs, 66 %). Rounds 1+ (DAgger): the NN drives, and the expert's answer is recorded at every state it visits. All data is pooled and the NN fitted again after each round.
+- Four versions, each adding one change to the one before (the last one continues from the third one's NN):
+
+| Version | Val safe success, last round (best) |
+|---|---|
+| Copies what 40/2 applies (u_safe) | 33 % (37 %) |
+| + smoothed goal as an input (97-D observation) | 49 % (49 %) |
+| + copies what the PD asks for, before the QP | 51 % (55 %) |
+| + practice runs of 30 s instead of 12 s | 51 % (57 %) |
+
+- **Copying alone fails:** 0 % after round 0 in the first two versions, 35 % in the third, although the error on the expert's own steps is only ~1 rad/s². Small errors add up and the NN leaves the states it knows.
+- **The smoothed goal matters:** 34 val runs safe only with it, 11 only without (p = 0.001). The PD's command depends on it.
+- **The PD command is easier to copy than u_safe:** average error 1.3 instead of ~5 rad/s². u_safe changes abruptly near obstacles.
+- **Why 30 s practice runs:** with 12 s the NN was rarely corrected where it gets stuck. Its error there was 22–26 rad/s², against 1.3 on average; 19 of the 45 stuck val runs succeed when 40/2 takes over (`diag_imit_near.py`).
+- **The differences between later rounds are noise:** on the 850 training scenarios rounds 2–5 all reach 66.7–67.6 %. On val they range from 57 to 51 % (round 5 alone is significantly below 40/2: 7 gained, 20 lost, p = 0.02), but 125 of the 150 val scenarios have the same result in rounds 1–5 (`diag_imit_rounds.py`).
+- NN used from here on: round 2 of the last version (`data/rl_cbf/imit/target_pd_30s/policy_round_2.npz`), which has no violation in either set:
+
+| | Val (150) | Training scenarios (850, seen in training) |
+|---|---|---|
+| 40/2 | 60 / 0 / 19 / 21 | 66.0 / 0.2 / 20.2 / 13.5 |
+| imitated NN | 57 / 0 / 15 / 29 | 67.6 / 0.0 / 17.8 / 14.6 |
+
+  On val: 11 runs gained, 16 lost, p = 0.44. Val is not unusually hard: 40/2 gets 60–61.5 % on val, set A and set B.
+
+## Part 9: PPO from the imitated NN, and why it does not work
+
+Setup: 0.5M steps with the policy fixed, to train the critic; then PPO with GAE λ 0.98, 24 600 steps (~40 episodes) per update, noise std 0.15 (±6 rad/s²), no near-goal bonus, no u_bar.
+
+**Learning rate 3e-4: collapse.** Val 57 → 5 % safe within 0.5M steps. The imitated NN reacts much more strongly to a weight change than the stage 1 NN (about 14× the KL for one step), so the updates overshot their KL limit 3–4×. Its output moved by 38 rad/s², more than its own size (32) (`diag_ppo_step.py`).
+
+**Learning rates 3e-5 and 1e-5: slow decline.** 1M steps each. Mean policies on the 850 training scenarios, with a control whose weights were changed randomly, by the same output change as under PPO (3.4 rad/s²) (`diag_ppo_850.py`, `diag_ppo_random.py`):
+
+| | Safe / violation / QP fail / timeout | Safe vs start: gained / lost |
+|---|---|---|
+| start | 67.6 / 0.0 / 17.8 / 14.6 | – |
+| PPO, lr 3e-5 | 62.4 / 0.0 / 18.7 / 18.9 | 26 / 71 |
+| PPO, lr 1e-5 | 62.8 / 0.1 / 18.6 / 18.5 | 14 / 55 |
+| random change 1 | 61.3 / 0.2 / 19.5 / 18.9 | 6 / 60 |
+| random change 2 | 62.0 / 0.4 / 18.8 / 18.8 | 13 / 61 |
+
+- All four are worse than the start (p < 0.001), through new deadlocks. PPO is no better than chance.
+- The policy wanders: successive 0.25M-step changes of its output are uncorrelated (cosine −0.20 to +0.07; `diag_ppo_drift.py`).
+
+**There is no measurable signal in the gradient** (`check_gradient.py`). The NN runs unchanged for 492 000 steps (895 episodes). Agreement = cosine between the policy gradients of the first and second half:
+
+| | Agreement |
+|---|---|
+| PPO as used (GAE 0.98) | −0.11 |
+| GAE 0.95 | −0.07 |
+| GAE 1.0 | +0.04 |
+| control without signal (advantages shuffled) | +0.11 |
+| control with a clear signal (smaller commands) | +0.90 |
+
+- Signal-to-noise ratio per update: −0.007 ± 0.009. Even at the upper end (+0.01), 10× more data per update would only bring the agreement to ~0.1.
+- Reading: around this NN, small random changes of the acceleration do not measurably change whether a run succeeds. The outcome depends mostly on the scenario, so PPO has nothing to learn from.
+- Limits: this holds for this starting point and this kind of exploration (independent noise at every step, ±6 rad/s²). It does not show that no better policy exists.
+
+## Open from the spec
+
+- Evaluation on sets A and B: not run, because nothing beats 40/2 on val. Both sets are still unused by the RL work.
+- Trajectory plots, and the no-filter ablation (only a 60 000-step test: every run ends in a violation).
