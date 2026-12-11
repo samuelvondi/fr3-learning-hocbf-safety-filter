@@ -4,6 +4,13 @@ High-level log of what was done. Results and findings are in the topic documents
 `per_pair_beta_findings.md` (experiments and analyses), `fallback_findings.md` (runtime fallback), `od_hocbf_findings.md` (optimal-decay controller), `dev_notes.md` (environment, tooling, verification),
 `paper_alignment.md` (the 2026-10 alignment of the code with the paper), `joint_limit_findings.md` (joint-box infeasibility), `remaining_failures_findings.md` (QP fails and timeouts left after brake), `training_stability_findings.md` (why the training does not converge), `qpfail_physical_findings.md` (are the remaining QP fails physically unavoidable), `env_modes_findings.md` (environment modes bounds / moving / spawn), `const_gain_grid_findings.md` (best constant gains per environment mode), `dt_sweep_findings.md` (time-step dependence of the γ plateau), `low_beta_mechanism_findings.md` (why low β avoids the moving-obstacle violations), `remaining_failures_40_1_findings.md` (what is left with constant 40/1; braking backup), `hard_env_findings.md` (one hard environment mode and its calibration), `es_training_findings.md` (ES gain training on the hard env), `qpfail_hard_findings.md` (why the hard env has so many QP fails).
 
+## 2026-12-10/11 — RL policy in front of the CBF-QP filter
+
+- New gym environment on the evaluation stack (`sim/gym_env.py`, checked bit for bit against the recorded 40/2 runs), policy code (`policy/rl_policy.py`), PPO trainer (`train/train_ppo.py`, stable-baselines3) and an opt-in `--rl-policy` flag in `compare_rollout_policies.py`.
+- Trained PD + NN (two runs) and a pure NN with a second network for past CBF corrections (u_bar), then a near-goal reward stage and a tuning stage; found and fixed a trainer error in the timeout handling.
+- Analyses in `data/rl_cbf/` (reward scale, critic, deadlocks, u_bar forgetting, wait-then-go baseline). Sets A and B untouched.
+- Findings in `rl_cbf_findings.md`.
+
 ## 2026-12-07 — Hard env: why learned gains do not help, and the causes of the QP fails
 
 - Continued the ES pilot to iteration 35 and stopped it; added per-run validation CSVs, `--train-max-s` (training-only horizon cap) and `--eval-features` to `train_es.py`; pilot plots (`data/es_train/plot_pilot.py`).
